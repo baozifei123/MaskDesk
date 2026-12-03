@@ -1,6 +1,6 @@
 [package]
 name = "maskdesk"
-version = "0.6.0"
+version = "0.6.1"
 description = "MaskDesk offline business document masking desktop app"
 authors = ["MaskDesk"]
 edition = "2021"

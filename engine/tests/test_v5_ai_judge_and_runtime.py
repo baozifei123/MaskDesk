@@ -748,12 +748,16 @@ def test_single_entity_delete_preview_api_and_manual_stamp_boxes(tmp_path: Path)
     ImageDraw.Draw(im).ellipse((160, 160, 240, 240), fill=(220, 20, 20))
     im.save(stamp_png)
 
-    # Create a 1-page PDF embedding that red stamp image
+    # Create a 3-page PDF: page 1 embeds the red stamp image, pages 2-3 have text
     stamp_pdf = tmp_path / "stamp_doc.pdf"
     doc = pymupdf.open()
     page = doc.new_page(width=400, height=400)
-    page.insert_text((30, 40), "Contract Page With Red Stamp", fontsize=12)
+    page.insert_text((30, 40), "Contract Page 1 With Red Stamp", fontsize=12)
     page.insert_image(pymupdf.Rect(0, 0, 400, 400), filename=str(stamp_png))
+    p_2 = doc.new_page(width=400, height=400)
+    p_2.insert_text((30, 40), "Contract Page 2 Appendix", fontsize=12)
+    p_3 = doc.new_page(width=400, height=400)
+    p_3.insert_text((30, 40), "Contract Page 3 Signatures", fontsize=12)
     doc.save(str(stamp_pdf))
     doc.close()
 
@@ -777,11 +781,14 @@ def test_single_entity_delete_preview_api_and_manual_stamp_boxes(tmp_path: Path)
     ents_after = client.get(f"/api/projects/{proj['id']}/entities", headers=hdrs).json()
     assert [e["canonical_text"] for e in ents_after] == ["杭州星河科技有限公司"]
 
-    # Preview meta + JPEG image
+    # Preview meta + JPEG image + CORS expose X-Total-Pages header for multi-page PDF
     meta = client.get("/api/preview/page-meta", params={"file_path": str(stamp_pdf)}, headers=hdrs).json()
-    assert meta["pages"] == 1 and meta["is_visual"] is True
-    img_resp = client.get("/api/preview/page-image", params={"file_path": str(stamp_pdf), "page": 1}, headers=hdrs)
+    assert meta["pages"] == 3 and meta["is_visual"] is True
+    cors_hdrs = {**hdrs, "Origin": "http://tauri.localhost"}
+    img_resp = client.get("/api/preview/page-image", params={"file_path": str(stamp_pdf), "page": 2}, headers=cors_hdrs)
     assert img_resp.status_code == 200 and img_resp.headers["content-type"].startswith("image/jpeg")
+    assert img_resp.headers.get("x-total-pages") == "3"
+    assert "x-total-pages" in img_resp.headers.get("access-control-expose-headers", "").lower()
     assert len(img_resp.content) > 500
 
     # 3) Test ManualRedactionBox physically wipes the red stamp pixels on BOTH PNG and PDF!

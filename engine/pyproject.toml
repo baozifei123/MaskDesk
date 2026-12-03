@@ -1,6 +1,6 @@
 [project]
 name = "maskdesk-engine"
-version = "0.6.0"
+version = "0.6.1"
 description = "MaskDesk offline business document masking & restoration engine"
 requires-python = ">=3.11,<3.14"
 dependencies = [

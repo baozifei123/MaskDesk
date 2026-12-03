@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   ChevronLeft,
   ChevronRight,
@@ -29,6 +29,7 @@ export const VisualRedactionCanvas: React.FC<VisualRedactionCanvasProps> = ({
   onClearPageBoxes,
 }) => {
   const [page, setPage] = useState(1);
+  const [pageInput, setPageInput] = useState("1");
   const [totalPages, setTotalPages] = useState(1);
   const [blobUrl, setBlobUrl] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -40,13 +41,55 @@ export const VisualRedactionCanvas: React.FC<VisualRedactionCanvasProps> = ({
   const [dragStart, setDragStart] = useState<{ x: number; y: number } | null>(null);
   const [dragCurr, setDragCurr] = useState<{ x: number; y: number } | null>(null);
 
+  // Reset to page 1 and fetch authoritative totalPages from JSON page-meta API
+  // (double insurance alongside X-Total-Pages response header)
   useEffect(() => {
     setPage(1);
+    setPageInput("1");
+    setTotalPages(1);
+    let cancelled = false;
+    api
+      .getPreviewPageMeta(filePath)
+      .then((meta) => {
+        if (!cancelled && meta.pages > 0) {
+          setTotalPages(meta.pages);
+        }
+      })
+      .catch(() => {
+        // Fallback to X-Total-Pages header from page-image
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [filePath]);
 
   useEffect(() => {
+    setPageInput(String(page));
+  }, [page]);
+
+  // Keyboard Left/Right arrow navigation across multi-page PDFs
+  useEffect(() => {
+    if (totalPages <= 1) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName?.toLowerCase();
+      if (tag === "input" || tag === "textarea" || tag === "select" || target?.isContentEditable) {
+        return;
+      }
+      if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        setPage((p) => Math.max(1, p - 1));
+      } else if (e.key === "ArrowRight") {
+        e.preventDefault();
+        setPage((p) => Math.min(totalPages, p + 1));
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [totalPages]);
+
+  useEffect(() => {
     let cancelled = false;
-    let createdUrl: string | null = null;
     setLoading(true);
     setError(null);
 
@@ -57,12 +100,13 @@ export const VisualRedactionCanvas: React.FC<VisualRedactionCanvasProps> = ({
           URL.revokeObjectURL(url);
           return;
         }
-        createdUrl = url;
         setBlobUrl((prev) => {
           if (prev) URL.revokeObjectURL(prev);
           return url;
         });
-        setTotalPages(tot);
+        if (tot > 0) {
+          setTotalPages((prev) => Math.max(prev, tot));
+        }
       })
       .catch((err) => {
         if (!cancelled) {
@@ -75,9 +119,6 @@ export const VisualRedactionCanvas: React.FC<VisualRedactionCanvasProps> = ({
 
     return () => {
       cancelled = true;
-      if (createdUrl) {
-        // revoked when replaced or unmounted
-      }
     };
   }, [filePath, page]);
 
@@ -87,12 +128,37 @@ export const VisualRedactionCanvas: React.FC<VisualRedactionCanvasProps> = ({
     };
   }, [blobUrl]);
 
-  const pageBoxes = boxes.filter(
-    (b) =>
-      (b.file_path === filePath ||
-        b.file_path.split(/[/\\]/).pop() === filePath.split(/[/\\]/).pop()) &&
-      b.page === page
+  const fileBoxes = useMemo(() => {
+    const base = filePath.split(/[/\\]/).pop();
+    return boxes.filter(
+      (b) => b.file_path === filePath || b.file_path.split(/[/\\]/).pop() === base
+    );
+  }, [boxes, filePath]);
+
+  const pageBoxes = useMemo(
+    () => fileBoxes.filter((b) => b.page === page),
+    [fileBoxes, page]
   );
+
+  // Sorted list of pages that already have manual boxes, for quick jump & review
+  const annotatedPages = useMemo(() => {
+    const counts = new Map<number, number>();
+    for (const b of fileBoxes) {
+      counts.set(b.page, (counts.get(b.page) ?? 0) + 1);
+    }
+    return Array.from(counts.entries()).sort((a, b) => a[0] - b[0]);
+  }, [fileBoxes]);
+
+  const commitPageJump = () => {
+    const parsed = Number.parseInt(pageInput.trim(), 10);
+    if (Number.isNaN(parsed)) {
+      setPageInput(String(page));
+      return;
+    }
+    const clamped = Math.max(1, Math.min(totalPages, parsed));
+    setPage(clamped);
+    setPageInput(String(clamped));
+  };
 
   const toNormalized = (e: React.MouseEvent): { x: number; y: number } | null => {
     const el = imgWrapRef.current;
@@ -185,23 +251,45 @@ export const VisualRedactionCanvas: React.FC<VisualRedactionCanvasProps> = ({
 
         <div className="flex items-center gap-2">
           {totalPages > 1 && (
-            <div className="inline-flex items-center gap-1 rounded-md border border-stone-200 bg-stone-50 px-1.5 py-0.5 font-mono text-[11px]">
+            <div
+              className="inline-flex items-center gap-1 rounded-md border border-stone-200 bg-stone-50 px-1.5 py-0.5 font-mono text-[11px]"
+              title="支持键盘 ← / → 键翻页，或直接输入页码回车跳转"
+            >
               <button
                 type="button"
                 disabled={page <= 1}
                 onClick={() => setPage((p) => Math.max(1, p - 1))}
                 className="rounded p-0.5 hover:bg-stone-200 disabled:opacity-40"
+                title="上一页 (←)"
               >
                 <ChevronLeft className="h-3.5 w-3.5" />
               </button>
-              <span>
-                第 {page} / {totalPages} 页
+              <span className="inline-flex items-center gap-1 text-stone-600">
+                第
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  value={pageInput}
+                  onChange={(e) => setPageInput(e.target.value.replace(/[^\d]/g, ""))}
+                  onBlur={commitPageJump}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      commitPageJump();
+                      (e.target as HTMLInputElement).blur();
+                    }
+                  }}
+                  aria-label="跳转页码"
+                  className="w-9 rounded border border-stone-300 bg-white px-1 py-0 text-center font-mono text-[11px] font-semibold text-stone-800 outline-none focus:border-teal-600"
+                />
+                / {totalPages} 页
               </span>
               <button
                 type="button"
                 disabled={page >= totalPages}
                 onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
                 className="rounded p-0.5 hover:bg-stone-200 disabled:opacity-40"
+                title="下一页 (→)"
               >
                 <ChevronRight className="h-3.5 w-3.5" />
               </button>
@@ -233,6 +321,29 @@ export const VisualRedactionCanvas: React.FC<VisualRedactionCanvasProps> = ({
           )}
         </div>
       </div>
+
+      {/* Quick-jump bar for pages that already have redaction boxes */}
+      {totalPages > 1 && annotatedPages.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5 border-b border-stone-200 bg-rose-50/50 px-3 py-1 text-[11px]">
+          <span className="font-medium text-rose-800">
+            已框选页 ({fileBoxes.length} 框)：
+          </span>
+          {annotatedPages.map(([pNum, cnt]) => (
+            <button
+              key={pNum}
+              type="button"
+              onClick={() => setPage(pNum)}
+              className={`rounded px-1.5 py-0.5 font-mono transition-colors ${
+                pNum === page
+                  ? "bg-rose-600 font-semibold text-white"
+                  : "bg-white text-rose-700 ring-1 ring-rose-200 hover:bg-rose-100"
+              }`}
+            >
+              第 {pNum} 页 ({cnt})
+            </button>
+          ))}
+        </div>
+      )}
 
       {/* Scrollable Interactive Image Surface */}
       <div
