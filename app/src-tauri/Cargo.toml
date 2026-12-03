@@ -1,0 +1,21 @@
+[package]
+name = "maskdesk"
+version = "0.6.0"
+description = "MaskDesk offline business document masking desktop app"
+authors = ["MaskDesk"]
+edition = "2021"
+
+[lib]
+name = "maskdesk_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-clipboard-manager = "2"
+tauri-plugin-global-shortcut = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

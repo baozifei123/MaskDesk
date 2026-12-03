@@ -1,0 +1,45 @@
+# Local tooling & IDE
+.claude/
+.codegraph/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Python engine environments, caches & build artifacts
+engine/.venv/
+engine/__pycache__/
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+engine/build/
+engine/dist/
+engine/*.spec
+*.egg-info/
+
+# Large models & bundled native binaries (downloaded by scripts or shipped in Releases)
+engine/models/ner_onnx/
+engine/bin/llama/
+*.onnx
+*.gguf
+*.gguf.part
+
+# Frontend & Tauri build artifacts
+app/node_modules/
+app/dist/
+app/src-tauri/target/
+app/src-tauri/resources/sidecar/
+app/src-tauri/resources/models/
+app/src-tauri/resources/llama/
+app/src-tauri/gen/
+
+# Runtime databases, keys, logs & user outputs
+*.db
+*.db-shm
+*.db-wal
+*.key
+*.log
+*.exe
+*.msi
+.env
+.env.*

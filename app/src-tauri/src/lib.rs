@@ -1,0 +1,467 @@
+use serde::Serialize;
+use std::fs::File;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::thread;
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{Emitter, Manager, RunEvent, State, WindowEvent};
+use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
+
+#[derive(Clone, Serialize)]
+pub struct EngineInfo {
+    pub host: String,
+    pub port: u16,
+    pub token: String,
+    pub error: Option<String>,
+}
+
+struct EngineProcess(Mutex<Option<Child>>);
+struct InitialOpenFiles(Mutex<Vec<String>>);
+struct QuittingFlag(AtomicBool);
+struct QuitOnCloseFlag(AtomicBool);
+
+#[tauri::command]
+fn set_quit_on_close(state: State<'_, QuitOnCloseFlag>, quit_on_close: bool) {
+    state.0.store(quit_on_close, Ordering::SeqCst);
+}
+
+#[tauri::command]
+fn open_in_explorer(path: String) -> Result<(), String> {
+    let p = PathBuf::from(&path);
+    #[cfg(target_os = "windows")]
+    {
+        let mut cmd = Command::new("explorer");
+        if p.is_file() {
+            cmd.arg(format!("/select,{}", p.display()));
+        } else {
+            cmd.arg(&p);
+        }
+        cmd.spawn().map_err(|e| format!("无法打开资源管理器: {e}"))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn get_engine_info(state: State<'_, EngineInfo>) -> EngineInfo {
+    state.inner().clone()
+}
+
+#[tauri::command]
+fn take_initial_open_files(state: State<'_, InitialOpenFiles>) -> Vec<String> {
+    if let Ok(mut guard) = state.0.lock() {
+        std::mem::take(&mut *guard)
+    } else {
+        Vec::new()
+    }
+}
+
+/// Fully quit MaskDesk (kills the Python engine, releasing 100% of its RAM back to Windows).
+#[tauri::command]
+fn quit_app(app: tauri::AppHandle) {
+    if let Some(q) = app.try_state::<QuittingFlag>() {
+        q.0.store(true, Ordering::SeqCst);
+    }
+    app.exit(0);
+}
+
+/// Strip Windows extended-length UNC prefix (`\\?\`) returned by Tauri `resource_dir()`.
+fn strip_unc_prefix(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(stripped) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(stripped)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+fn find_dev_engine_dir() -> Option<PathBuf> {
+    let mut cur = std::env::current_dir().ok()?;
+    for _ in 0..4 {
+        let candidate = cur.join("engine");
+        if candidate.join("pyproject.toml").exists() {
+            return Some(candidate);
+        }
+        if !cur.pop() {
+            break;
+        }
+    }
+    None
+}
+
+fn read_log_tail(log_path: &Path) -> String {
+    let content = std::fs::read_to_string(log_path).unwrap_or_default();
+    let lines: Vec<&str> = content.lines().collect();
+    let start = lines.len().saturating_sub(10);
+    lines[start..].join("\n")
+}
+
+fn collect_cli_open_files() -> Vec<String> {
+    let mut files = Vec::new();
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--open-file" {
+            if let Some(p) = args.next() {
+                if !p.trim().is_empty() {
+                    files.push(p);
+                }
+            }
+        } else if !arg.starts_with('-') && Path::new(&arg).exists() {
+            files.push(arg);
+        }
+    }
+    files
+}
+
+fn show_main_window(app: &tauri::AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
+fn spawn_python_sidecar(
+    app_data_dir: &Path,
+    resource_dir: Option<&Path>,
+) -> Result<(Child, EngineInfo), String> {
+    let clean_data_dir = strip_unc_prefix(app_data_dir);
+    std::fs::create_dir_all(&clean_data_dir)
+        .map_err(|e| format!("无法创建本地数据目录: {e}"))?;
+    let db_path = clean_data_dir.join("maskdesk_vault.db");
+    let log_path = clean_data_dir.join("engine.log");
+
+    let clean_res_dir = resource_dir.map(strip_unc_prefix);
+
+    let resource_exe = clean_res_dir
+        .as_ref()
+        .map(|r| r.join("sidecar").join("maskdesk-engine.exe"));
+    let resource_model = clean_res_dir
+        .as_ref()
+        .map(|r| r.join("models").join("ner_onnx"));
+
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(strip_unc_prefix));
+    let sibling_exe = exe_dir
+        .as_ref()
+        .map(|d| d.join("sidecar").join("maskdesk-engine.exe"));
+    let sibling_model = exe_dir
+        .as_ref()
+        .map(|d| d.join("models").join("ner_onnx"));
+
+    let bundled_exe = resource_exe
+        .filter(|p| p.exists())
+        .or_else(|| sibling_exe.filter(|p| p.exists()));
+    let bundled_model = resource_model
+        .filter(|m| m.join("model.onnx").exists())
+        .or_else(|| sibling_model.filter(|m| m.join("model.onnx").exists()));
+
+    // In debug builds (`tauri dev`), ALWAYS prefer live Python source via `uv run` so backend edits
+    // take effect immediately instead of accidentally running an older frozen sidecar binary!
+    let prefer_dev = cfg!(debug_assertions);
+    let dev_engine_dir = if prefer_dev {
+        find_dev_engine_dir()
+    } else {
+        None
+    };
+
+    let mut cmd = if let Some(engine_dir) = dev_engine_dir {
+        let mut c = Command::new("uv");
+        c.args(["run", "--project"])
+            .arg(&engine_dir)
+            .args([
+                "python",
+                "-m",
+                "maskdesk.api.server",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "0",
+                "--token",
+                "auto",
+                "--db",
+            ])
+            .arg(&db_path);
+        let model_dir = engine_dir.join("models").join("ner_onnx");
+        if model_dir.join("model.onnx").exists() {
+            c.arg("--model-dir").arg(model_dir);
+        }
+        c
+    } else if let Some(exe) = bundled_exe {
+        let mut c = Command::new(&exe);
+        if let Some(parent) = exe.parent() {
+            c.current_dir(parent);
+        }
+        c.args(["--host", "127.0.0.1", "--port", "0", "--token", "auto", "--db"])
+            .arg(&db_path);
+        if let Some(model_dir) = bundled_model {
+            c.arg("--model-dir").arg(model_dir);
+        }
+        c
+    } else if let Some(engine_dir) = find_dev_engine_dir() {
+        let mut c = Command::new("uv");
+        c.args(["run", "--project"])
+            .arg(&engine_dir)
+            .args([
+                "python",
+                "-m",
+                "maskdesk.api.server",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "0",
+                "--token",
+                "auto",
+                "--db",
+            ])
+            .arg(&db_path);
+        let model_dir = engine_dir.join("models").join("ner_onnx");
+        if model_dir.join("model.onnx").exists() {
+            c.arg("--model-dir").arg(model_dir);
+        }
+        c
+    } else {
+        return Err(format!(
+            "未找到内置引擎 sidecar/maskdesk-engine.exe（resource_dir={:?}）",
+            clean_res_dir
+        ));
+    };
+
+    let stderr_stdio = File::create(&log_path)
+        .map(Stdio::from)
+        .unwrap_or_else(|_| Stdio::null());
+
+    cmd.stdout(Stdio::piped()).stderr(stderr_stdio);
+    #[cfg(target_os = "windows")]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("无法启动本地引擎进程: {e}"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "无法读取本地引擎输出流".to_string())?;
+
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    let mut info: Option<EngineInfo> = None;
+
+    for _ in 0..80 {
+        line.clear();
+        let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("MASKDESK_READY ") {
+            let mut host = "127.0.0.1".to_string();
+            let mut port: u16 = 8765;
+            let mut token = String::new();
+            for part in rest.split_whitespace() {
+                if let Some(v) = part.strip_prefix("host=") {
+                    host = v.to_string();
+                } else if let Some(v) = part.strip_prefix("port=") {
+                    port = v.parse().unwrap_or(8765);
+                } else if let Some(v) = part.strip_prefix("token=") {
+                    token = v.to_string();
+                }
+            }
+            info = Some(EngineInfo {
+                host,
+                port,
+                token,
+                error: None,
+            });
+            break;
+        }
+    }
+
+    let resolved = match info {
+        Some(v) => v,
+        None => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let tail = read_log_tail(&log_path);
+            return Err(format!(
+                "本地引擎启动异常（日志见 {}）：\n{}",
+                log_path.display(),
+                if tail.is_empty() {
+                    "未收到引擎就绪信号"
+                } else {
+                    &tail
+                }
+            ));
+        }
+    };
+
+    thread::spawn(move || {
+        let mut sink = String::new();
+        while reader.read_line(&mut sink).unwrap_or(0) > 0 {
+            sink.clear();
+        }
+    });
+
+    Ok((child, resolved))
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let initial_files = collect_cli_open_files();
+
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_clipboard_manager::init())
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .setup(move |app| {
+            let data_dir = app
+                .path()
+                .app_data_dir()
+                .unwrap_or_else(|_| PathBuf::from(".maskdesk"));
+            let resource_dir = app.path().resource_dir().ok();
+
+            let (child_opt, info) =
+                match spawn_python_sidecar(&data_dir, resource_dir.as_deref()) {
+                    Ok((child, info)) => (Some(child), info),
+                    Err(err) => {
+                        eprintln!("[MaskDesk] Sidecar spawn failed: {err}");
+                        (
+                            None,
+                            EngineInfo {
+                                host: "127.0.0.1".into(),
+                                port: 8765,
+                                token: String::new(),
+                                error: Some(err),
+                            },
+                        )
+                    }
+                };
+
+            app.manage(EngineProcess(Mutex::new(child_opt)));
+            app.manage(info);
+            app.manage(InitialOpenFiles(Mutex::new(initial_files)));
+            app.manage(QuittingFlag(AtomicBool::new(false)));
+            app.manage(QuitOnCloseFlag(AtomicBool::new(true)));
+
+            // System Tray icon + menu for instant clipboard workflow
+            let open_item = MenuItem::with_id(app, "open", "打开 MaskDesk 主窗口", true, None::<&str>)?;
+            let mask_item = MenuItem::with_id(app, "quick_mask", "快捷脱敏剪贴板 (Ctrl+Shift+M)", true, None::<&str>)?;
+            let restore_item = MenuItem::with_id(app, "quick_restore", "快捷还原剪贴板 (Ctrl+Shift+R)", true, None::<&str>)?;
+            let quit_item = MenuItem::with_id(app, "quit", "彻底退出 MaskDesk", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&open_item, &mask_item, &restore_item, &quit_item])?;
+
+            if let Some(icon) = app.default_window_icon().cloned() {
+                let _ = TrayIconBuilder::new()
+                    .icon(icon)
+                    .tooltip("MaskDesk 净文脱敏工坊（离线运行中）")
+                    .menu(&menu)
+                    .on_menu_event(|app_handle, event| match event.id.as_ref() {
+                        "open" => show_main_window(app_handle),
+                        "quick_mask" => {
+                            show_main_window(app_handle);
+                            let _ = app_handle.emit("maskdesk://quick-mask", ());
+                        }
+                        "quick_restore" => {
+                            let _ = app_handle.emit("maskdesk://quick-restore", ());
+                        }
+                        "quit" => {
+                            if let Some(q) = app_handle.try_state::<QuittingFlag>() {
+                                q.0.store(true, Ordering::SeqCst);
+                            }
+                            app_handle.exit(0);
+                        }
+                        _ => {}
+                    })
+                    .on_tray_icon_event(|tray, event| {
+                        if let TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        } = event
+                        {
+                            show_main_window(tray.app_handle());
+                        }
+                    })
+                    .build(app);
+            }
+
+            // Global shortcuts: Ctrl+Shift+M (Quick Mask) & Ctrl+Shift+R (Quick Restore)
+            let sc_mask = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyM);
+            let sc_restore = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyR);
+
+            let _ = app.global_shortcut().on_shortcut(sc_mask, |app_handle, _sc, ev| {
+                if ev.state() == ShortcutState::Pressed {
+                    show_main_window(app_handle);
+                    let _ = app_handle.emit("maskdesk://quick-mask", ());
+                }
+            });
+            let _ = app.global_shortcut().on_shortcut(sc_restore, |app_handle, _sc, ev| {
+                if ev.state() == ShortcutState::Pressed {
+                    let _ = app_handle.emit("maskdesk://quick-restore", ());
+                }
+            });
+
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            // Default behaviour: clicking [X] fully exits MaskDesk and frees 100% of engine RAM.
+            // The user can explicitly switch on "关闭时最小化到托盘" in Settings (default OFF).
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let quit_on_close = window
+                    .app_handle()
+                    .try_state::<QuitOnCloseFlag>()
+                    .map(|q| q.0.load(Ordering::SeqCst))
+                    .unwrap_or(true);
+                if !quit_on_close {
+                    api.prevent_close();
+                    let _ = window.hide();
+                } else {
+                    if let Some(q) = window.app_handle().try_state::<QuittingFlag>() {
+                        q.0.store(true, Ordering::SeqCst);
+                    }
+                    window.app_handle().exit(0);
+                }
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_engine_info,
+            take_initial_open_files,
+            quit_app,
+            set_quit_on_close,
+            open_in_explorer
+        ])
+        .build(tauri::generate_context!())
+        .expect("error while building MaskDesk tauri application");
+
+    app.run(|app_handle, event| {
+        if let RunEvent::Exit = event {
+            if let Some(proc_state) = app_handle.try_state::<EngineProcess>() {
+                if let Ok(mut guard) = proc_state.0.lock() {
+                    if let Some(mut child) = guard.take() {
+                        #[cfg(target_os = "windows")]
+                        {
+                            let mut tk = Command::new("taskkill");
+                            tk.args(["/F", "/T", "/PID", &child.id().to_string()])
+                                .stdout(Stdio::null())
+                                .stderr(Stdio::null())
+                                .creation_flags(0x08000000);
+                            let _ = tk.status();
+                        }
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    }
+                }
+            }
+        }
+    });
+}
