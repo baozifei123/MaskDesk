@@ -4,6 +4,7 @@ import {
   FolderPlus,
   Loader2,
   Power,
+  Radio,
   RotateCcw,
   Settings,
   Shield,
@@ -16,22 +17,29 @@ import {
   quitDesktopApp,
   readSystemClipboard,
   setQuitOnClose,
+  showNativeToast,
   takeInitialOpenFiles,
+  updateFirewallRuntimeState,
   writeSystemClipboard,
 } from "./api/client";
 import { MaskWorkbench, type WorkbenchProgress } from "./components/MaskWorkbench";
+import { PrivacyGatewayPanel } from "./components/PrivacyGatewayPanel";
 import { QuickMaskModal } from "./components/QuickMaskModal";
 import { RestoreStudio } from "./components/RestoreStudio";
 import { SettingsPanel } from "./components/SettingsPanel";
 import { VaultGlossary } from "./components/VaultGlossary";
-import type {
-  EngineHealth,
-  LLMAuditConfig,
-  OllamaDetectionResult,
-  ProjectSummary,
+import {
+  EPHEMERAL_PROJECT_ID,
+  EPHEMERAL_PROJECT_NAME,
+  type EngineHealth,
+  type FirewallMode,
+  type FirewallRuntimeState,
+  type LLMAuditConfig,
+  type OllamaDetectionResult,
+  type ProjectSummary,
 } from "./types/maskdesk";
 
-type TabKey = "mask" | "restore" | "vault" | "settings";
+type TabKey = "mask" | "restore" | "vault" | "gateway" | "settings";
 
 export const App: React.FC = () => {
   const [tab, setTab] = useState<TabKey>("mask");
@@ -61,6 +69,7 @@ export const App: React.FC = () => {
 
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [activeProjectId, setActiveProjectId] = useState<string>("");
+  const [gatewayRunning, setGatewayRunning] = useState<boolean>(false);
   const [creatingProject, setCreatingProject] = useState(false);
   const [newProjectName, setNewProjectName] = useState("");
   const [workbenchProgress, setWorkbenchProgress] = useState<WorkbenchProgress | null>(null);
@@ -68,9 +77,40 @@ export const App: React.FC = () => {
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const [incomingPaths, setIncomingPaths] = useState<string[]>([]);
   const [dragHovering, setDragHovering] = useState(false);
+  // v0.7.0 default: stay resident in system tray so Ctrl+Shift+M/R work all day (idle OCR/LLM auto-releases)
   const [quitOnClose, setQuitOnCloseState] = useState<boolean>(() => {
     try {
-      const saved = localStorage.getItem("maskdesk_quit_on_close");
+      const saved = localStorage.getItem("maskdesk_quit_on_close_v7");
+      return saved === null ? false : saved === "true";
+    } catch {
+      return false;
+    }
+  });
+  const [hudProjectId, setHudProjectIdState] = useState<string>(() => {
+    try {
+      return localStorage.getItem("maskdesk_hud_project_id") || EPHEMERAL_PROJECT_ID;
+    } catch {
+      return EPHEMERAL_PROJECT_ID;
+    }
+  });
+  const [firewallMode, setFirewallModeState] = useState<FirewallMode>(() => {
+    try {
+      const saved = localStorage.getItem("maskdesk_firewall_mode");
+      return saved === "strict" ? "strict" : "smart";
+    } catch {
+      return "smart";
+    }
+  });
+  const [silentMode, setSilentModeState] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("maskdesk_silent_mode") === "true";
+    } catch {
+      return false;
+    }
+  });
+  const [preserveMacroLocation, setPreserveMacroLocationState] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem("maskdesk_preserve_macro_location");
       return saved === null ? true : saved === "true";
     } catch {
       return true;
@@ -98,16 +138,80 @@ export const App: React.FC = () => {
   const handleToggleQuitOnClose = useCallback((val: boolean) => {
     setQuitOnCloseState(val);
     try {
-      localStorage.setItem("maskdesk_quit_on_close", String(val));
+      localStorage.setItem("maskdesk_quit_on_close_v7", String(val));
     } catch {
       // ignore
     }
     void setQuitOnClose(val);
   }, []);
 
+  const handleSetHudProjectId = useCallback((pid: string) => {
+    setHudProjectIdState(pid);
+    try {
+      localStorage.setItem("maskdesk_hud_project_id", pid);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const handleSetFirewallMode = useCallback((mode: FirewallMode) => {
+    setFirewallModeState(mode);
+    try {
+      localStorage.setItem("maskdesk_firewall_mode", mode);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const handleToggleSilentMode = useCallback((val: boolean) => {
+    setSilentModeState(val);
+    try {
+      localStorage.setItem("maskdesk_silent_mode", String(val));
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const handleTogglePreserveMacroLocation = useCallback((val: boolean) => {
+    setPreserveMacroLocationState(val);
+    try {
+      localStorage.setItem("maskdesk_preserve_macro_location", String(val));
+    } catch {
+      // ignore
+    }
+  }, []);
+
   useEffect(() => {
     void setQuitOnClose(quitOnClose);
   }, [quitOnClose]);
+
+  const resolvedHudProjectName =
+    hudProjectId === EPHEMERAL_PROJECT_ID
+      ? EPHEMERAL_PROJECT_NAME
+      : projects.find((p) => p.id === hudProjectId)?.name ?? EPHEMERAL_PROJECT_NAME;
+  const resolvedHudProjectId =
+    hudProjectId === EPHEMERAL_PROJECT_ID || projects.some((p) => p.id === hudProjectId)
+      ? hudProjectId
+      : EPHEMERAL_PROJECT_ID;
+
+  // Keep Rust tray + HUD runtime state synchronized
+  useEffect(() => {
+    if (!isTauriRuntime() || booting) return;
+    void updateFirewallRuntimeState({
+      active_project_id: resolvedHudProjectId,
+      active_project_name: resolvedHudProjectName,
+      firewall_mode: firewallMode,
+      silent_mode: silentMode,
+      preserve_macro_location: preserveMacroLocation,
+    });
+  }, [
+    booting,
+    resolvedHudProjectId,
+    resolvedHudProjectName,
+    firewallMode,
+    silentMode,
+    preserveMacroLocation,
+  ]);
 
   const showToast = useCallback((msg: string) => {
     setToastMsg(msg);
@@ -173,6 +277,10 @@ export const App: React.FC = () => {
         setHealth(h);
         await refreshProjects();
         void refreshOllama();
+        void api
+          .gatewayStatus()
+          .then((st) => setGatewayRunning(st.running))
+          .catch(() => {});
         setBooting(false);
         return;
       } catch (err) {
@@ -192,11 +300,13 @@ export const App: React.FC = () => {
     void bootstrap();
   }, [bootstrap]);
 
-  // Listen to Tauri global shortcuts (Ctrl+Shift+M / Ctrl+Shift+R), tray actions, drag-drop, & right-click CLI files
+  // Listen to Tauri global shortcuts (Ctrl+Shift+M / Ctrl+Shift+R), HUD sync, tray actions, drag-drop, & right-click CLI files
   useEffect(() => {
     if (!isTauriRuntime() || !activeProjectId) return;
     let unlistenMask: (() => void) | null = null;
+    let unlistenSilentMask: (() => void) | null = null;
     let unlistenRestore: (() => void) | null = null;
+    let unlistenFwSync: (() => void) | null = null;
     let unlistenDrop: (() => void) | null = null;
 
     (async () => {
@@ -211,26 +321,102 @@ export const App: React.FC = () => {
       unlistenMask = await listen("maskdesk://quick-mask", () => {
         setQuickMaskOpen(true);
       });
-      unlistenRestore = await listen("maskdesk://quick-restore", async () => {
+
+      unlistenFwSync = await listen<FirewallRuntimeState>(
+        "maskdesk://firewall-state-changed",
+        (ev) => {
+          const st = ev.payload;
+          if (!st) return;
+          if (st.active_project_id && st.active_project_id !== hudProjectId) {
+            handleSetHudProjectId(st.active_project_id);
+          }
+          if (st.firewall_mode === "smart" || st.firewall_mode === "strict") {
+            if (st.firewall_mode !== firewallMode) handleSetFirewallMode(st.firewall_mode);
+          }
+          if (typeof st.silent_mode === "boolean" && st.silent_mode !== silentMode) {
+            handleToggleSilentMode(st.silent_mode);
+          }
+          if (
+            typeof st.preserve_macro_location === "boolean" &&
+            st.preserve_macro_location !== preserveMacroLocation
+          ) {
+            handleTogglePreserveMacroLocation(st.preserve_macro_location);
+          }
+        }
+      );
+
+      unlistenSilentMask = await listen("maskdesk://silent-mask", async () => {
         try {
           const text = await readSystemClipboard();
           if (!text.trim()) {
-            showToast("剪贴板为空，无法执行快捷还原");
+            await showNativeToast(resolvedHudProjectName, "剪贴板为空，请先 Ctrl+C 复制内容", "warn");
             return;
           }
-          const res = await api.restoreText(activeProjectId, {
+          const res = await api.firewallSilentMask({
+            project_id: resolvedHudProjectId,
             text,
-            reverse_amounts: false,
-            reverse_dates: false,
+            firewall_mode: firewallMode,
+            preserve_macro_location: preserveMacroLocation,
+            mode: "REVERSIBLE",
+            scale_tsv_amounts: false,
           });
-          if (res.restored_text && res.replaced_count > 0) {
-            await writeSystemClipboard(res.restored_text);
-            showToast(`剪贴板已一键还原 ${res.replaced_count} 处，可直接 Ctrl+V 粘贴！`);
-          } else {
-            showToast("剪贴板中未匹配到当前项目的脱敏代号");
+          await writeSystemClipboard(res.masked_text);
+          const tokenHint =
+            res.summary_tokens.length > 0
+              ? `（${res.summary_tokens.slice(0, 3).join("、")}${res.summary_tokens.length > 3 ? " 等" : ""}）`
+              : "";
+          const msg =
+            res.replaced_count > 0
+              ? `已静默脱敏 ${res.replaced_count} 处${tokenHint}，可直接 Ctrl+V`
+              : "未检测到敏感实体，剪贴板保持原文";
+          await showNativeToast(res.project_name, msg, res.replaced_count > 0 ? "success" : "info");
+          if (resolvedHudProjectId !== EPHEMERAL_PROJECT_ID && res.replaced_count > 0) {
+            void refreshProjects();
           }
         } catch (err) {
-          showToast(`快捷还原失败：${err instanceof Error ? err.message : String(err)}`);
+          await showNativeToast(
+            resolvedHudProjectName,
+            `静默脱敏失败：${err instanceof Error ? err.message : String(err)}`,
+            "warn"
+          );
+        }
+      });
+
+      unlistenRestore = await listen("maskdesk://silent-restore", async () => {
+        try {
+          const text = await readSystemClipboard();
+          if (!text.trim()) {
+            await showNativeToast(resolvedHudProjectName, "剪贴板为空，无法执行快捷还原", "warn");
+            return;
+          }
+          const res = await api.firewallRestore({
+            project_id: resolvedHudProjectId,
+            text,
+          });
+          if (res.replaced_count > 0) {
+            await writeSystemClipboard(res.restored_text);
+            const unmatchedHint =
+              res.unmatched_tokens.length > 0
+                ? `（另有 ${res.unmatched_tokens.length} 个未匹配代号）`
+                : "";
+            await showNativeToast(
+              res.project_name,
+              `已还原 ${res.replaced_count} 处${unmatchedHint}，可直接 Ctrl+V`,
+              "success"
+            );
+          } else {
+            await showNativeToast(
+              res.project_name,
+              "未匹配到当前项目的脱敏代号（可按 Ctrl+Shift+M 切项目）",
+              "info"
+            );
+          }
+        } catch (err) {
+          await showNativeToast(
+            resolvedHudProjectName,
+            `快捷还原失败：${err instanceof Error ? err.message : String(err)}`,
+            "warn"
+          );
         }
       });
 
@@ -254,10 +440,26 @@ export const App: React.FC = () => {
 
     return () => {
       unlistenMask?.();
+      unlistenSilentMask?.();
       unlistenRestore?.();
+      unlistenFwSync?.();
       unlistenDrop?.();
     };
-  }, [activeProjectId, showToast]);
+  }, [
+    activeProjectId,
+    hudProjectId,
+    resolvedHudProjectId,
+    resolvedHudProjectName,
+    firewallMode,
+    silentMode,
+    preserveMacroLocation,
+    handleSetHudProjectId,
+    handleSetFirewallMode,
+    handleToggleSilentMode,
+    handleTogglePreserveMacroLocation,
+    refreshProjects,
+    showToast,
+  ]);
 
   const handleCreateProject = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -324,6 +526,7 @@ export const App: React.FC = () => {
             { key: "mask" as TabKey, label: "脱敏工作台", icon: ShieldCheck },
             { key: "restore" as TabKey, label: "一键还原", icon: RotateCcw },
             { key: "vault" as TabKey, label: "映射与词库", icon: BookLock },
+            { key: "gateway" as TabKey, label: "隐私代理 & MCP", icon: Radio },
             { key: "settings" as TabKey, label: "引擎与隐私", icon: Settings },
           ].map((item) => {
             const Icon = item.icon;
@@ -333,14 +536,22 @@ export const App: React.FC = () => {
                 key={item.key}
                 type="button"
                 onClick={() => setTab(item.key)}
-                className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-xs font-medium transition-colors ${
+                className={`flex w-full items-center justify-between rounded-lg px-3 py-2 text-xs font-medium transition-colors ${
                   active
                     ? "bg-white text-teal-900 shadow-xs ring-1 ring-stone-200/80"
                     : "text-stone-600 hover:bg-stone-200/50 hover:text-stone-900"
                 }`}
               >
-                <Icon className={`h-4 w-4 ${active ? "text-teal-700" : "text-stone-500"}`} />
-                {item.label}
+                <span className="flex items-center gap-2.5">
+                  <Icon className={`h-4 w-4 ${active ? "text-teal-700" : "text-stone-500"}`} />
+                  {item.label}
+                </span>
+                {item.key === "gateway" && gatewayRunning && (
+                  <span
+                    className="h-2 w-2 rounded-full bg-emerald-500"
+                    title="本地隐私代理运行中"
+                  />
+                )}
               </button>
             );
           })}
@@ -457,8 +668,20 @@ export const App: React.FC = () => {
                 </span>
               </button>
             )}
-            <div className="text-[11px] text-stone-500">
-              快捷键：Ctrl+Shift+M 脱敏剪贴板 · Ctrl+Shift+R 还原剪贴板
+            <button
+              type="button"
+              onClick={() => setTab("settings")}
+              title="点击配置托盘剪贴板隐私防火墙（Ctrl+Shift+M 脱敏 / Ctrl+Shift+R 还原）"
+              className="inline-flex items-center gap-1.5 rounded-full border border-teal-200 bg-teal-50/80 px-2.5 py-1 text-[11px] font-medium text-teal-900 hover:bg-teal-100"
+            >
+              <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+              <span>
+                剪贴板防火墙：{resolvedHudProjectName} · {firewallMode === "strict" ? "精准词库" : "智能平衡"}
+                {silentMode ? " · 极速静默" : ""}
+              </span>
+            </button>
+            <div className="hidden text-[11px] text-stone-500 xl:block">
+              Ctrl+Shift+M 脱敏 · Ctrl+Shift+R 还原
             </div>
           </div>
         </header>
@@ -500,14 +723,29 @@ export const App: React.FC = () => {
               onDataChanged={() => void refreshProjects()}
             />
           )}
+          {tab === "gateway" && (
+            <PrivacyGatewayPanel
+              projects={projects}
+              onGatewayRunningChange={setGatewayRunning}
+            />
+          )}
           {tab === "settings" && (
             <SettingsPanel
               health={health}
               ollama={ollama}
               llmConfig={llmConfig}
+              projects={projects}
+              hudProjectId={resolvedHudProjectId}
+              firewallMode={firewallMode}
+              silentMode={silentMode}
+              preserveMacroLocation={preserveMacroLocation}
               quitOnClose={quitOnClose}
               enableL3FullScan={enableL3FullScan}
               selectedJudgeTarget={selectedJudgeTarget}
+              onSelectHudProjectId={handleSetHudProjectId}
+              onSelectFirewallMode={handleSetFirewallMode}
+              onToggleSilentMode={handleToggleSilentMode}
+              onTogglePreserveMacroLocation={handleTogglePreserveMacroLocation}
               onSelectJudgeTarget={handleSelectJudgeTarget}
               onToggleEnableL3FullScan={setEnableL3FullScan}
               onToggleQuitOnClose={handleToggleQuitOnClose}

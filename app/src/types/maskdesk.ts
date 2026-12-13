@@ -47,6 +47,118 @@ export type ScenarioPreset =
 
 export type MaskMode = "REVERSIBLE" | "IRREVERSIBLE";
 
+export type FirewallMode = "smart" | "strict";
+
+export const EPHEMERAL_PROJECT_ID = "__ephemeral__";
+export const EPHEMERAL_PROJECT_NAME = "临时会话（用完即焚）";
+
+export interface FirewallRuntimeState {
+  active_project_id: string;
+  active_project_name: string;
+  firewall_mode: FirewallMode;
+  silent_mode: boolean;
+  preserve_macro_location: boolean;
+}
+
+export interface FirewallScanResult {
+  project_id: string;
+  project_name: string;
+  firewall_mode: FirewallMode;
+  preserve_macro_location: boolean;
+  is_tsv: boolean;
+  tsv_rows: number;
+  tsv_cols: number;
+  findings: ScanFinding[];
+  existing_token_map: Record<string, string>;
+}
+
+export interface FirewallMaskResult {
+  project_id: string;
+  project_name: string;
+  masked_text: string;
+  replaced_count: number;
+  scaled_cells: number;
+  summary_tokens: string[];
+  applied_mappings: EntityMapping[];
+}
+
+export interface FirewallRestoreResult {
+  project_id: string;
+  project_name: string;
+  restored_text: string;
+  replaced_count: number;
+  unmatched_tokens: string[];
+}
+
+export interface EphemeralStats {
+  project_id: string;
+  name: string;
+  entity_count: number;
+  updated_at: string;
+}
+
+export interface ToastPayload {
+  project_label: string;
+  message: string;
+  kind: "success" | "info" | "warn";
+}
+
+export interface UpstreamPreset {
+  id: string;
+  name: string;
+  base_url: string;
+  protocol: "openai" | "anthropic" | "both" | string;
+  description: string;
+}
+
+export interface GatewayConfig {
+  enabled: boolean;
+  port: number;
+  active_upstream_id: string;
+  custom_upstream_urls: Record<string, string>;
+  default_project_id: string;
+  firewall_mode: FirewallMode;
+  preserve_macro_location: boolean;
+  allow_multimodal_passthrough: boolean;
+  mcp_enabled: boolean;
+  mcp_allowed_dirs: string[];
+}
+
+export interface GatewayStatus {
+  running: boolean;
+  host: string;
+  port: number;
+  openai_base_url: string;
+  anthropic_base_url: string;
+  mcp_http_url: string;
+  last_error?: string | null;
+  config: GatewayConfig;
+  presets: UpstreamPreset[];
+}
+
+export interface MaskedEntityNotice {
+  text: string;
+  token: string;
+  category: string;
+}
+
+export interface ProxyAuditEntry {
+  id: string;
+  timestamp: string;
+  protocol: "openai" | "anthropic" | "mcp" | string;
+  upstream_id: string;
+  model: string;
+  project_id: string;
+  project_name: string;
+  status: "proxied" | "blocked_multimodal" | "blocked_sandbox" | "error" | string;
+  stream: boolean;
+  masked_count: number;
+  restored_count: number;
+  masked_entities: MaskedEntityNotice[];
+  latency_ms: number;
+  detail: string;
+}
+
 export interface RiskWarning {
   severity: "high" | "medium" | "info";
   code: string;

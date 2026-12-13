@@ -6,7 +6,17 @@ import type {
   EngineHealth,
   EntityCategory,
   EntityMapping,
+  EphemeralStats,
+  FirewallMaskResult,
+  FirewallMode,
+  FirewallRestoreResult,
+  FirewallRuntimeState,
+  FirewallScanResult,
+  GatewayConfig,
+  GatewayStatus,
   ImageMaskStyle,
+  ProxyAuditEntry,
+  ToastPayload,
   JudgeAsyncJob,
   JudgeReport,
   LLMAuditConfig,
@@ -175,6 +185,70 @@ export async function setQuitOnClose(quitOnClose: boolean): Promise<void> {
     await invoke("set_quit_on_close", { quitOnClose });
   } catch {
     // ignore outside tauri
+  }
+}
+
+export async function getFirewallRuntimeState(): Promise<FirewallRuntimeState | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return await invoke<FirewallRuntimeState>("get_firewall_state");
+  } catch {
+    return null;
+  }
+}
+
+export async function updateFirewallRuntimeState(next: FirewallRuntimeState): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    await invoke("update_firewall_state", { next });
+  } catch {
+    // ignore outside tauri
+  }
+}
+
+export async function hideHudAndRestoreFocus(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    await invoke("hide_hud_and_restore_focus");
+  } catch {
+    // ignore outside tauri
+  }
+}
+
+export async function openMainWindow(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    await invoke("open_main_window_cmd");
+  } catch {
+    // ignore
+  }
+}
+
+export async function showNativeToast(
+  projectLabel: string,
+  message: string,
+  kind: "success" | "info" | "warn" = "success"
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    await invoke("show_native_toast", { projectLabel, message, kind });
+  } catch {
+    // ignore
+  }
+}
+
+export async function getLatestToast(): Promise<ToastPayload | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return await invoke<ToastPayload | null>("get_latest_toast");
+  } catch {
+    return null;
   }
 }
 
@@ -597,4 +671,87 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+
+  // ---- v0.7.0 High-Frequency Firewall & Global Whitelist APIs ----
+  firewallScan: (payload: {
+    project_id: string;
+    text: string;
+    firewall_mode: FirewallMode;
+    preserve_macro_location: boolean;
+  }) =>
+    apiFetch<FirewallScanResult>("/api/firewall/scan", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  firewallMask: (payload: {
+    project_id: string;
+    text: string;
+    findings: ScanFinding[];
+    mode?: MaskMode;
+    scale_tsv_amounts?: boolean;
+  }) =>
+    apiFetch<FirewallMaskResult>("/api/firewall/mask", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  firewallSilentMask: (payload: {
+    project_id: string;
+    text: string;
+    firewall_mode: FirewallMode;
+    preserve_macro_location: boolean;
+    mode?: MaskMode;
+    scale_tsv_amounts?: boolean;
+  }) =>
+    apiFetch<FirewallMaskResult>("/api/firewall/silent-mask", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  firewallRestore: (payload: { project_id: string; text: string }) =>
+    apiFetch<FirewallRestoreResult>("/api/firewall/restore", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  ephemeralStats: () => apiFetch<EphemeralStats>("/api/firewall/ephemeral/stats"),
+
+  ephemeralClear: () =>
+    apiFetch<{ cleared: number }>("/api/firewall/ephemeral/clear", { method: "POST" }),
+
+  getGlobalWhitelist: () => apiFetch<{ items: string[] }>("/api/global-whitelist"),
+
+  addGlobalWhitelist: (text: string) =>
+    apiFetch<{ items: string[] }>("/api/global-whitelist", {
+      method: "POST",
+      body: JSON.stringify({ text }),
+    }),
+
+  removeGlobalWhitelist: (text: string) =>
+    apiFetch<{ items: string[] }>(
+      `/api/global-whitelist?text=${encodeURIComponent(text)}`,
+      { method: "DELETE" }
+    ),
+
+  // ---- v0.8.0 Local AI Privacy Gateway & MCP APIs ----
+  gatewayStatus: () => apiFetch<GatewayStatus>("/api/gateway/status"),
+
+  gatewayUpdateConfig: (cfg: GatewayConfig) =>
+    apiFetch<GatewayStatus>("/api/gateway/config", {
+      method: "POST",
+      body: JSON.stringify(cfg),
+    }),
+
+  gatewayStart: () =>
+    apiFetch<GatewayStatus>("/api/gateway/start", { method: "POST" }),
+
+  gatewayStop: () =>
+    apiFetch<GatewayStatus>("/api/gateway/stop", { method: "POST" }),
+
+  gatewayAudit: (limit = 80) =>
+    apiFetch<{ entries: ProxyAuditEntry[] }>(`/api/gateway/audit?limit=${limit}`),
+
+  gatewayAuditClear: () =>
+    apiFetch<{ cleared: number }>("/api/gateway/audit/clear", { method: "POST" }),
 };

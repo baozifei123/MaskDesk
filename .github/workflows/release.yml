@@ -1,0 +1,135 @@
+name: CI & Windows Release Build
+
+on:
+  push:
+    branches: [main]
+    tags:
+      - "v*"
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    name: Python & Frontend Tests
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Setup Node & pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+          cache-dependency-path: app/pnpm-lock.yaml
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Python engine dependencies
+        run: uv sync --project engine --python 3.12 --extra dev
+
+      - name: Run Python unit tests
+        run: uv run --project engine pytest engine/tests -v
+
+      - name: Install frontend dependencies & build
+        run: |
+          pnpm --dir app install --frozen-lockfile
+          pnpm --dir app build
+
+      - name: Cargo check (Tauri desktop shell)
+        run: cargo check --manifest-path app/src-tauri/Cargo.toml
+
+  release-windows:
+    name: Build Windows Installer & Portable Zip
+    needs: test
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Setup Node & pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+          cache-dependency-path: app/pnpm-lock.yaml
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Sync engine dependencies (including build extras)
+        run: uv sync --project engine --python 3.12 --extra dev --extra build
+
+      - name: Download & quantize offline Chinese NER ONNX model
+        run: uv run --project engine python engine/scripts/download_ner_model.py
+
+      - name: Fetch Windows Vulkan llama-server binary
+        run: uv run --project engine python engine/scripts/fetch_llama_server.py
+
+      - name: Freeze Python sidecar (maskdesk-engine.exe)
+        run: uv run --project engine python engine/scripts/build_sidecar.py
+
+      - name: Build Tauri NSIS installer
+        run: |
+          pnpm --dir app install --frozen-lockfile
+          pnpm --dir app tauri build
+
+      - name: Assemble Portable Zip & SHA-256 checksums
+        shell: pwsh
+        run: |
+          $ver = (Get-Content app/src-tauri/tauri.conf.json | ConvertFrom-Json).version
+          $distDir = "release_artifacts"
+          $portableDir = "$distDir/MaskDesk_${ver}_x64-portable"
+          New-Item -ItemType Directory -Force -Path $portableDir | Out-Null
+
+          Copy-Item "app/src-tauri/target/release/maskdesk.exe" "$portableDir/MaskDesk.exe"
+          Copy-Item -Recurse "app/src-tauri/resources/sidecar" "$portableDir/sidecar"
+          Copy-Item -Recurse "app/src-tauri/resources/models" "$portableDir/models"
+          Copy-Item -Recurse "app/src-tauri/resources/llama" "$portableDir/llama"
+
+          $zipPath = "$distDir/MaskDesk_${ver}_x64-portable.zip"
+          Compress-Archive -Path "$portableDir/*" -DestinationPath $zipPath -Force
+
+          $nsisExe = Get-ChildItem "app/src-tauri/target/release/bundle/nsis/*-setup.exe" | Select-Object -First 1
+          Copy-Item $nsisExe.FullName "$distDir/"
+
+          $hashes = Get-ChildItem "$distDir/*.exe", "$distDir/*.zip" | ForEach-Object {
+            $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+            "$h  $($_.Name)"
+          }
+          $hashes | Set-Content -Encoding UTF8 "$distDir/SHA256SUMS.txt"
+          Get-Content "$distDir/SHA256SUMS.txt"
+
+      - name: Upload Release Artifacts
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release_artifacts/*.exe
+            release_artifacts/*.zip
+            release_artifacts/SHA256SUMS.txt
+          generate_release_notes: true

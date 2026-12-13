@@ -5,6 +5,7 @@ import json
 import os
 import secrets
 import sqlite3
+import threading
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -79,13 +80,23 @@ class WorkspaceStore:
     def __init__(self, db_path: Path, master_password: Optional[str] = None) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
+        self._lock = threading.RLock()
+        self._conn = self._open_connection()
         self._init_schema()
         self._crypto = self._init_crypto(master_password)
 
+    def _open_connection(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path), check_same_thread=False, timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA foreign_keys=ON")
+        return conn
+
     def close(self) -> None:
-        self._conn.close()
+        with self._lock:
+            self._conn.close()
 
     def _init_schema(self) -> None:
         self._conn.executescript(
@@ -114,14 +125,16 @@ class WorkspaceStore:
         self._conn.commit()
 
     def _get_meta(self, key: str) -> Optional[str]:
-        row = self._conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
-        return row["value"] if row else None
+        with self._lock:
+            row = self._conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+            return row["value"] if row else None
 
     def _set_meta(self, key: str, value: str) -> None:
-        self._conn.execute(
-            "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (key, value)
-        )
-        self._conn.commit()
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (key, value)
+            )
+            self._conn.commit()
 
     def _init_crypto(self, master_password: Optional[str]) -> CryptoBox:
         mode = self._get_meta("key_mode")
@@ -206,8 +219,7 @@ class WorkspaceStore:
         except OSError:
             pass
 
-        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
+        self._conn = self._open_connection()
         self._init_schema()
         if reset_in_place:
             self._conn.executescript("DELETE FROM entities; DELETE FROM projects; DELETE FROM meta;")
@@ -220,76 +232,85 @@ class WorkspaceStore:
         return box
 
     def _load_project_payload(self, project_id: str) -> dict:
-        row = self._conn.execute(
-            "SELECT enc_payload FROM projects WHERE id = ?", (project_id,)
-        ).fetchone()
-        if not row:
-            raise KeyError(f"Project not found: {project_id}")
-        return json.loads(self._crypto.decrypt_str(row["enc_payload"], aad=project_id.encode()))
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT enc_payload FROM projects WHERE id = ?", (project_id,)
+            ).fetchone()
+            if not row:
+                raise KeyError(f"Project not found: {project_id}")
+            return json.loads(self._crypto.decrypt_str(row["enc_payload"], aad=project_id.encode()))
 
     def _save_project_payload(self, project_id: str, payload: dict) -> None:
-        enc = self._crypto.encrypt_str(
-            json.dumps(payload, ensure_ascii=False), aad=project_id.encode()
-        )
-        self._conn.execute(
-            "UPDATE projects SET enc_payload = ?, updated_at = ? WHERE id = ?",
-            (enc, _utc_now(), project_id),
-        )
-        self._conn.commit()
+        with self._lock:
+            enc = self._crypto.encrypt_str(
+                json.dumps(payload, ensure_ascii=False), aad=project_id.encode()
+            )
+            self._conn.execute(
+                "UPDATE projects SET enc_payload = ?, updated_at = ? WHERE id = ?",
+                (enc, _utc_now(), project_id),
+            )
+            self._conn.commit()
 
     def create_project(self, name: str) -> ProjectSummary:
-        project_id = uuid.uuid4().hex[:12]
-        now = _utc_now()
-        clean_name = name.strip() or "未命名项目"
-        payload = {
-            "name": clean_name,
-            "numeric_secret": _generate_numeric_secret().model_dump(),
-            "custom_terms": [],
-            "whitelist_terms": [],
-            "token_counters": {},
-            "custom_prefixes": {},
-            "excel_scaled_columns": {},
-        }
-        enc = self._crypto.encrypt_str(
-            json.dumps(payload, ensure_ascii=False), aad=project_id.encode()
-        )
-        # Store opaque placeholder in plaintext column so client project names never sit unencrypted in SQLite!
-        self._conn.execute(
-            "INSERT INTO projects(id, name, created_at, updated_at, enc_payload) VALUES (?, ?, ?, ?, ?)",
-            (project_id, f"vault:{project_id}", now, now, enc),
-        )
-        self._conn.commit()
-        return ProjectSummary(
-            id=project_id,
-            name=clean_name,
-            created_at=now,
-            updated_at=now,
-        )
+        with self._lock:
+            project_id = uuid.uuid4().hex[:12]
+            now = _utc_now()
+            clean_name = name.strip() or "未命名项目"
+            payload = {
+                "name": clean_name,
+                "numeric_secret": _generate_numeric_secret().model_dump(),
+                "custom_terms": [],
+                "whitelist_terms": [],
+                "token_counters": {},
+                "custom_prefixes": {},
+                "excel_scaled_columns": {},
+            }
+            enc = self._crypto.encrypt_str(
+                json.dumps(payload, ensure_ascii=False), aad=project_id.encode()
+            )
+            # Store opaque placeholder in plaintext column so client project names never sit unencrypted in SQLite!
+            self._conn.execute(
+                "INSERT INTO projects(id, name, created_at, updated_at, enc_payload) VALUES (?, ?, ?, ?, ?)",
+                (project_id, f"vault:{project_id}", now, now, enc),
+            )
+            self._conn.commit()
+            return ProjectSummary(
+                id=project_id,
+                name=clean_name,
+                created_at=now,
+                updated_at=now,
+            )
 
     def list_projects(self) -> List[ProjectSummary]:
-        rows = self._conn.execute(
-            "SELECT id, name, created_at, updated_at, enc_payload FROM projects ORDER BY updated_at DESC"
-        ).fetchall()
-        summaries: List[ProjectSummary] = []
-        for row in rows:
-            pid = row["id"]
-            payload = json.loads(self._crypto.decrypt_str(row["enc_payload"], aad=pid.encode()))
-            display_name = payload.get("name") or row["name"]
-            ent_count = self._conn.execute(
-                "SELECT COUNT(*) AS c FROM entities WHERE project_id = ?", (pid,)
-            ).fetchone()["c"]
-            summaries.append(
-                ProjectSummary(
-                    id=pid,
-                    name=display_name,
-                    created_at=row["created_at"],
-                    updated_at=row["updated_at"],
-                    entity_count=ent_count,
-                    custom_term_count=len(payload.get("custom_terms", [])),
-                    whitelist_count=len(payload.get("whitelist_terms", [])),
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, name, created_at, updated_at, enc_payload FROM projects ORDER BY updated_at DESC"
+            ).fetchall()
+            summaries: List[ProjectSummary] = []
+            for row in rows:
+                pid = row["id"]
+                payload = json.loads(self._crypto.decrypt_str(row["enc_payload"], aad=pid.encode()))
+                display_name = payload.get("name") or row["name"]
+                ent_count = self._conn.execute(
+                    "SELECT COUNT(*) AS c FROM entities WHERE project_id = ?", (pid,)
+                ).fetchone()["c"]
+                summaries.append(
+                    ProjectSummary(
+                        id=pid,
+                        name=display_name,
+                        created_at=row["created_at"],
+                        updated_at=row["updated_at"],
+                        entity_count=ent_count,
+                        custom_term_count=len(payload.get("custom_terms", [])),
+                        whitelist_count=len(payload.get("whitelist_terms", [])),
+                    )
                 )
-            )
-        return summaries
+            return summaries
+
+    def get_project_name(self, project_id: str) -> str:
+        with self._lock:
+            payload = self._load_project_payload(project_id)
+            return str(payload.get("name") or project_id)
 
     def record_scaled_excel_columns(
         self, project_id: str, file_key: str, sheet_columns: Dict[str, List[str]]
@@ -318,10 +339,11 @@ class WorkspaceStore:
 
     def wipe_project(self, project_id: str) -> None:
         """Permanently delete a project, all mappings, and VACUUM free pages."""
-        self._conn.execute("DELETE FROM entities WHERE project_id = ?", (project_id,))
-        self._conn.execute("DELETE FROM projects WHERE id = ?", (project_id,))
-        self._conn.commit()
-        self._conn.execute("VACUUM")
+        with self._lock:
+            self._conn.execute("DELETE FROM entities WHERE project_id = ?", (project_id,))
+            self._conn.execute("DELETE FROM projects WHERE id = ?", (project_id,))
+            self._conn.commit()
+            self._conn.execute("VACUUM")
 
     def get_numeric_secret(self, project_id: str) -> NumericSecret:
         payload = self._load_project_payload(project_id)
@@ -390,35 +412,74 @@ class WorkspaceStore:
         payload["custom_prefixes"] = prefixes
         self._save_project_payload(project_id, payload)
 
+    def list_global_whitelist(self) -> List[str]:
+        with self._lock:
+            enc = self._get_meta("global_whitelist_enc")
+            if not enc:
+                return []
+            try:
+                raw = self._crypto.decrypt_str(enc, aad=b"global_whitelist")
+                items = json.loads(raw)
+                if isinstance(items, list):
+                    return [str(x).strip() for x in items if str(x).strip()]
+            except Exception:
+                return []
+            return []
+
+    def add_global_whitelist(self, text: str) -> List[str]:
+        clean = text.strip()
+        with self._lock:
+            wl = set(self.list_global_whitelist())
+            if clean:
+                wl.add(clean)
+            ordered = sorted(wl)
+            enc = self._crypto.encrypt_str(
+                json.dumps(ordered, ensure_ascii=False), aad=b"global_whitelist"
+            )
+            self._set_meta("global_whitelist_enc", enc)
+            return ordered
+
+    def remove_global_whitelist(self, text: str) -> List[str]:
+        clean = text.strip()
+        with self._lock:
+            ordered = [t for t in self.list_global_whitelist() if t != clean]
+            enc = self._crypto.encrypt_str(
+                json.dumps(ordered, ensure_ascii=False), aad=b"global_whitelist"
+            )
+            self._set_meta("global_whitelist_enc", enc)
+            return ordered
+
     def list_entities(self, project_id: str) -> List[EntityMapping]:
-        rows = self._conn.execute(
-            "SELECT enc_payload FROM entities WHERE project_id = ? ORDER BY created_at ASC",
-            (project_id,),
-        ).fetchall()
-        entities: List[EntityMapping] = []
-        for row in rows:
-            raw = self._crypto.decrypt_str(row["enc_payload"], aad=project_id.encode())
-            entities.append(EntityMapping(**json.loads(raw)))
-        return entities
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT enc_payload FROM entities WHERE project_id = ? ORDER BY created_at ASC",
+                (project_id,),
+            ).fetchall()
+            entities: List[EntityMapping] = []
+            for row in rows:
+                raw = self._crypto.decrypt_str(row["enc_payload"], aad=project_id.encode())
+                entities.append(EntityMapping(**json.loads(raw)))
+            return entities
 
     def _save_entity(self, project_id: str, mapping: EntityMapping) -> None:
-        enc = self._crypto.encrypt_str(
-            mapping.model_dump_json(), aad=project_id.encode()
-        )
-        exists = self._conn.execute(
-            "SELECT 1 FROM entities WHERE id = ? AND project_id = ?", (mapping.id, project_id)
-        ).fetchone()
-        if exists:
-            self._conn.execute(
-                "UPDATE entities SET enc_payload = ? WHERE id = ? AND project_id = ?",
-                (enc, mapping.id, project_id),
+        with self._lock:
+            enc = self._crypto.encrypt_str(
+                mapping.model_dump_json(), aad=project_id.encode()
             )
-        else:
-            self._conn.execute(
-                "INSERT INTO entities(id, project_id, created_at, enc_payload) VALUES (?, ?, ?, ?)",
-                (mapping.id, project_id, _utc_now(), enc),
-            )
-        self._conn.commit()
+            exists = self._conn.execute(
+                "SELECT 1 FROM entities WHERE id = ? AND project_id = ?", (mapping.id, project_id)
+            ).fetchone()
+            if exists:
+                self._conn.execute(
+                    "UPDATE entities SET enc_payload = ? WHERE id = ? AND project_id = ?",
+                    (enc, mapping.id, project_id),
+                )
+            else:
+                self._conn.execute(
+                    "INSERT INTO entities(id, project_id, created_at, enc_payload) VALUES (?, ?, ?, ?)",
+                    (mapping.id, project_id, _utc_now(), enc),
+                )
+            self._conn.commit()
 
     def get_or_create_entity(
         self,
@@ -429,81 +490,84 @@ class WorkspaceStore:
         distinct_alias_tokens: bool = False,
     ) -> EntityMapping:
         """Allocate or reuse a consistent project-wide token for an entity family."""
-        canonical_text = canonical_text.strip()
-        clean_aliases = [
-            a.strip() for a in (aliases or []) if a.strip() and a.strip() != canonical_text
-        ]
-        existing_entities = self.list_entities(project_id)
+        with self._lock:
+            canonical_text = canonical_text.strip()
+            clean_aliases = [
+                a.strip() for a in (aliases or []) if a.strip() and a.strip() != canonical_text
+            ]
+            existing_entities = self.list_entities(project_id)
 
-        for ent in existing_entities:
-            known = {ent.canonical_text, *ent.aliases}
-            if canonical_text in known or any(a in known for a in clean_aliases):
-                # Merge any newly discovered aliases into this entity family
-                merged_aliases = set(ent.aliases)
-                if canonical_text != ent.canonical_text:
-                    # If new canonical is longer than existing canonical, promote it
-                    if len(canonical_text) > len(ent.canonical_text):
-                        merged_aliases.add(ent.canonical_text)
-                        ent.canonical_text = canonical_text
-                        ent.irreversible_mask = build_irreversible_mask(canonical_text, ent.category)
-                    else:
-                        merged_aliases.add(canonical_text)
-                for a in clean_aliases:
-                    if a != ent.canonical_text:
-                        merged_aliases.add(a)
-                ent.aliases = sorted(merged_aliases, key=len, reverse=True)
-                if distinct_alias_tokens:
-                    ent.distinct_alias_tokens = True
-                self._save_entity(project_id, ent)
-                return ent
+            for ent in existing_entities:
+                known = {ent.canonical_text, *ent.aliases}
+                if canonical_text in known or any(a in known for a in clean_aliases):
+                    # Merge any newly discovered aliases into this entity family
+                    merged_aliases = set(ent.aliases)
+                    if canonical_text != ent.canonical_text:
+                        # If new canonical is longer than existing canonical, promote it
+                        if len(canonical_text) > len(ent.canonical_text):
+                            merged_aliases.add(ent.canonical_text)
+                            ent.canonical_text = canonical_text
+                            ent.irreversible_mask = build_irreversible_mask(canonical_text, ent.category)
+                        else:
+                            merged_aliases.add(canonical_text)
+                    for a in clean_aliases:
+                        if a != ent.canonical_text:
+                            merged_aliases.add(a)
+                    ent.aliases = sorted(merged_aliases, key=len, reverse=True)
+                    if distinct_alias_tokens:
+                        ent.distinct_alias_tokens = True
+                    self._save_entity(project_id, ent)
+                    return ent
 
-        payload = self._load_project_payload(project_id)
-        counters: Dict[str, int] = payload.get("token_counters", {})
-        next_num = counters.get(category.value, 0) + 1
-        counters[category.value] = next_num
-        payload["token_counters"] = counters
-        self._save_project_payload(project_id, payload)
+            payload = self._load_project_payload(project_id)
+            counters: Dict[str, int] = payload.get("token_counters", {})
+            next_num = counters.get(category.value, 0) + 1
+            counters[category.value] = next_num
+            payload["token_counters"] = counters
+            self._save_project_payload(project_id, payload)
 
-        prefixes: Dict[str, str] = payload.get("custom_prefixes", {})
-        label = prefixes.get(category.value) or CATEGORY_TOKEN_LABELS.get(category, "敏感项")
-        token = f"[{label}_{next_num:02d}]"
+            prefixes: Dict[str, str] = payload.get("custom_prefixes", {})
+            label = prefixes.get(category.value) or CATEGORY_TOKEN_LABELS.get(category, "敏感项")
+            token = f"[{label}_{next_num:02d}]"
 
-        mapping = EntityMapping(
-            id=uuid.uuid4().hex[:12],
-            canonical_text=canonical_text,
-            aliases=sorted(set(clean_aliases), key=len, reverse=True),
-            category=category,
-            token=token,
-            distinct_alias_tokens=distinct_alias_tokens,
-            irreversible_mask=build_irreversible_mask(canonical_text, category),
-        )
-        self._save_entity(project_id, mapping)
-        return mapping
+            mapping = EntityMapping(
+                id=uuid.uuid4().hex[:12],
+                canonical_text=canonical_text,
+                aliases=sorted(set(clean_aliases), key=len, reverse=True),
+                category=category,
+                token=token,
+                distinct_alias_tokens=distinct_alias_tokens,
+                irreversible_mask=build_irreversible_mask(canonical_text, category),
+            )
+            self._save_entity(project_id, mapping)
+            return mapping
 
     def delete_entity(self, project_id: str, entity_id: str) -> bool:
         """Delete a single persisted entity mapping from a project vault."""
-        cur = self._conn.execute(
-            "DELETE FROM entities WHERE project_id = ? AND id = ?",
-            (project_id, entity_id),
-        )
-        self._conn.commit()
-        return cur.rowcount > 0
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM entities WHERE project_id = ? AND id = ?",
+                (project_id, entity_id),
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
 
     def merge_entities(self, project_id: str, primary_id: str, secondary_id: str) -> EntityMapping:
-        entities = {e.id: e for e in self.list_entities(project_id)}
-        if primary_id not in entities or secondary_id not in entities:
-            raise KeyError("Entity not found")
-        primary = entities[primary_id]
-        secondary = entities[secondary_id]
-        merged_aliases = set(primary.aliases) | {secondary.canonical_text} | set(secondary.aliases)
-        merged_aliases.discard(primary.canonical_text)
-        primary.aliases = sorted(merged_aliases, key=len, reverse=True)
-        self._save_entity(project_id, primary)
-        self._conn.execute(
-            "DELETE FROM entities WHERE id = ? AND project_id = ?", (secondary_id, project_id)
-        )
-        self._conn.commit()
-        return primary
+        with self._lock:
+            entities = {e.id: e for e in self.list_entities(project_id)}
+            if primary_id not in entities or secondary_id not in entities:
+                raise KeyError("Entity not found")
+            primary = entities[primary_id]
+            secondary = entities[secondary_id]
+            merged_aliases = set(primary.aliases) | {secondary.canonical_text} | set(secondary.aliases)
+            merged_aliases.discard(primary.canonical_text)
+            primary.aliases = sorted(merged_aliases, key=len, reverse=True)
+            self._save_entity(project_id, primary)
+            self._conn.execute(
+                "DELETE FROM entities WHERE id = ? AND project_id = ?", (secondary_id, project_id)
+            )
+            self._conn.commit()
+            return primary
 
     def export_encrypted_glossary(self, project_id: str, password: str) -> str:
         """Export custom terms and whitelist as a password-encrypted portable bundle."""

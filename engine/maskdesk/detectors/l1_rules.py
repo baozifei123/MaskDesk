@@ -170,7 +170,10 @@ _COMPANY_RE = re.compile(
 )
 
 _LEADING_NOISE_RE = re.compile(
-    r"^(?:根据|按照|依据|关于|对于|鉴于|针对|通过|经过|以及|并且|或者|但是|同时|其中|包括|涉及|属于|作为|"
+    r"^(?:请帮我|请帮忙|帮我|帮忙|请你|请|麻烦|继续|再次|重新|"
+    r"分析|审阅|审查|审核|核查|核对|检查|查询|检索|总结|概括|归纳|对比|比较|翻译|润色|改写|评估|"
+    r"撰写|起草|编写|整理|提取|梳理|阅读|查看|看看|介绍|解释|说明|回答|处理|脱敏|还原|"
+    r"根据|按照|依据|关于|对于|鉴于|针对|通过|经过|以及|并且|或者|但是|同时|其中|包括|涉及|属于|作为|"
     r"代表|委托|授权|指定|确认|同意|决定|要求|通知|告知|提交|支付|转入|汇入|签订|签署|收到|取得|收购|投资|"
     r"控股|参股|关联方|主要客户|核心客户|第一大客户|客户|供应商|甲方|乙方|丙方|丁方|发行人|标的公司|目标公司|"
     r"母公司|子公司|交易对手|受让方|转让方|出让方|担保方|借款人|贷款人|承租方|出租方|买方|卖方|收款方|付款方|"
@@ -233,9 +236,13 @@ _KV_SECRET_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Foreign / English corporate entities (e.g. "Sequoia Capital China", "Acme Holdings Ltd.")
+# Foreign / English corporate entities (e.g. "Sequoia Capital China", "Acme Holdings Ltd.", "Nova Semiconductor Co., Ltd.")
 _EN_COMPANY_RE = re.compile(
-    r"(?<![A-Za-z])([A-Z][A-Za-z0-9&.\-]*(?:\s+[A-Z][A-Za-z0-9&.\-]*){0,4}\s+(?:Inc\.?|Ltd\.?|LLC|L\.L\.C\.|Corp\.?|Corporation|Limited|Holdings|Capital(?:\s+(?:China|Partners|Group))?|Partners|Ventures|Technologies|Consulting|LLP))(?![A-Za-z0-9])"
+    r"(?<![A-Za-z])([A-Z][A-Za-z0-9&.\-]*(?:\s+[A-Z][A-Za-z0-9&.\-]*){0,5}\s+"
+    r"(?:Co\.,?\s*Ltd\.?|Co\.,?\s*Limited|Pte\.?\s*Ltd\.?|Inc\.?|Ltd\.?|LLC|L\.L\.C\.|Corp\.?|Corporation|"
+    r"Limited|Holdings|Capital(?:\s+(?:China|Partners|Group))?|Partners|Ventures|Technologies|"
+    r"Semiconductor|Microelectronics|Pharmaceuticals|Pharma|Consulting|Advisors|Associates|"
+    r"Asset\s+Management|Securities|Group|GmbH|PLC|LLP))(?![A-Za-z0-9])"
 )
 
 # Common English full names (2 capitalized words) with strict stopword filter against document headings/places

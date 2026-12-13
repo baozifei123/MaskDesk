@@ -428,7 +428,9 @@ class MaskDeskPipeline:
 
     def _build_l1(self, project_id: str) -> L1RuleDetector:
         custom_terms = self.store.list_custom_terms(project_id)
-        whitelist = self.store.list_whitelist(project_id)
+        whitelist = list(self.store.list_whitelist(project_id))
+        if hasattr(self.store, "list_global_whitelist"):
+            whitelist.extend(self.store.list_global_whitelist())
         existing_entities = self.store.list_entities(project_id)
 
         combined_custom = list(custom_terms)

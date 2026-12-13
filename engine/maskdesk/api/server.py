@@ -6,6 +6,7 @@ import secrets
 import socket
 import sys
 import threading
+import time
 import traceback
 import uuid
 from pathlib import Path
@@ -18,6 +19,13 @@ from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 
 from maskdesk import __version__
+from maskdesk.detectors.firewall_policy import (
+    FirewallEngine,
+    FirewallMaskResult,
+    FirewallMode,
+    FirewallRestoreResult,
+    FirewallScanResult,
+)
 from maskdesk.detectors.l2_onnx_ner import OnnxNerDetector
 from maskdesk.detectors.l3_judge import CalibratedJudge
 from maskdesk.detectors.l3_llm_audit import (
@@ -54,7 +62,9 @@ from maskdesk.models import (
     ScenarioPreset,
 )
 from maskdesk.pipeline import MaskDeskPipeline
+from maskdesk.proxy import GatewayConfig, LocalPrivacyGatewayManager
 from maskdesk.security.crypto import InvalidPasswordError
+from maskdesk.storage.ephemeral import EPHEMERAL_PROJECT_ID, EphemeralSessionStore
 from maskdesk.storage.workspace import WorkspaceStore
 
 
@@ -203,6 +213,39 @@ class ImportGgufRequest(BaseModel):
     file_path: str
 
 
+class FirewallScanRequest(BaseModel):
+    project_id: str = EPHEMERAL_PROJECT_ID
+    text: str
+    firewall_mode: FirewallMode = FirewallMode.SMART
+    preserve_macro_location: bool = True
+
+
+class FirewallMaskRequest(BaseModel):
+    project_id: str = EPHEMERAL_PROJECT_ID
+    text: str
+    findings: List[ScanFinding]
+    mode: MaskMode = MaskMode.REVERSIBLE
+    scale_tsv_amounts: bool = False
+
+
+class FirewallSilentMaskRequest(BaseModel):
+    project_id: str = EPHEMERAL_PROJECT_ID
+    text: str
+    firewall_mode: FirewallMode = FirewallMode.SMART
+    preserve_macro_location: bool = True
+    mode: MaskMode = MaskMode.REVERSIBLE
+    scale_tsv_amounts: bool = False
+
+
+class FirewallRestoreRequest(BaseModel):
+    project_id: str = EPHEMERAL_PROJECT_ID
+    text: str
+
+
+class GlobalWhitelistRequest(BaseModel):
+    text: str
+
+
 def create_app(
     db_path: Path,
     model_dir: Optional[Path] = None,
@@ -210,8 +253,17 @@ def create_app(
     session_token: Optional[str] = None,
 ) -> FastAPI:
     store = WorkspaceStore(db_path=db_path, master_password=master_password)
+    ephemeral = EphemeralSessionStore()
     l2 = OnnxNerDetector(model_dir=model_dir)
+    firewall = FirewallEngine(store=store, ephemeral=ephemeral, l2_detector=l2)
+    gateway_mgr = LocalPrivacyGatewayManager(store=store, firewall=firewall)
+    if gateway_mgr.get_config().enabled:
+        try:
+            gateway_mgr.start()
+        except Exception:
+            pass
     llama_mgr = ManagedLlamaManager(app_data_dir=db_path.resolve().parent)
+    last_heavy_activity = [time.monotonic()]
 
     cors_origin_re = r"^https?://(localhost|127\.0\.0\.1|tauri\.localhost)(:\d+)?$|^tauri://localhost$"
     app = FastAPI(title="MaskDesk Local Engine", version=__version__)
@@ -248,6 +300,7 @@ def create_app(
             raise HTTPException(status_code=401, detail="Invalid session token")
 
     def _make_pipeline(llm_config: Optional[LLMAuditConfig] = None) -> MaskDeskPipeline:
+        last_heavy_activity[0] = time.monotonic()
         auditor = LLMAuditor(llm_config) if llm_config else None
         return MaskDeskPipeline(store=store, l2_detector=l2, l3_auditor=auditor)
 
@@ -963,6 +1016,124 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    # ---- v0.7.0 High-Frequency Privacy Firewall & Global Whitelist APIs ----
+
+    @app.post("/api/firewall/scan", response_model=FirewallScanResult, dependencies=[Depends(_verify_token)])
+    def firewall_scan_ep(req: FirewallScanRequest) -> FirewallScanResult:
+        try:
+            return firewall.scan(
+                project_id=req.project_id,
+                text=req.text,
+                firewall_mode=req.firewall_mode,
+                preserve_macro_location=req.preserve_macro_location,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/firewall/mask", response_model=FirewallMaskResult, dependencies=[Depends(_verify_token)])
+    def firewall_mask_ep(req: FirewallMaskRequest) -> FirewallMaskResult:
+        try:
+            return firewall.mask(
+                project_id=req.project_id,
+                text=req.text,
+                findings=req.findings,
+                mode=req.mode,
+                scale_tsv_amounts=req.scale_tsv_amounts,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/firewall/silent-mask", response_model=FirewallMaskResult, dependencies=[Depends(_verify_token)])
+    def firewall_silent_mask_ep(req: FirewallSilentMaskRequest) -> FirewallMaskResult:
+        try:
+            return firewall.silent_mask(
+                project_id=req.project_id,
+                text=req.text,
+                firewall_mode=req.firewall_mode,
+                preserve_macro_location=req.preserve_macro_location,
+                mode=req.mode,
+                scale_tsv_amounts=req.scale_tsv_amounts,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/firewall/restore", response_model=FirewallRestoreResult, dependencies=[Depends(_verify_token)])
+    def firewall_restore_ep(req: FirewallRestoreRequest) -> FirewallRestoreResult:
+        try:
+            return firewall.restore(project_id=req.project_id, text=req.text)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/firewall/ephemeral/stats", dependencies=[Depends(_verify_token)])
+    def firewall_ephemeral_stats_ep() -> dict:
+        return ephemeral.stats()
+
+    @app.post("/api/firewall/ephemeral/clear", dependencies=[Depends(_verify_token)])
+    def firewall_ephemeral_clear_ep() -> dict:
+        return {"cleared": ephemeral.clear()}
+
+    @app.get("/api/global-whitelist", dependencies=[Depends(_verify_token)])
+    def get_global_whitelist_ep() -> dict:
+        return {"items": store.list_global_whitelist()}
+
+    @app.post("/api/global-whitelist", dependencies=[Depends(_verify_token)])
+    def add_global_whitelist_ep(req: GlobalWhitelistRequest) -> dict:
+        return {"items": store.add_global_whitelist(req.text)}
+
+    @app.delete("/api/global-whitelist", dependencies=[Depends(_verify_token)])
+    def remove_global_whitelist_ep(text: str) -> dict:
+        return {"items": store.remove_global_whitelist(text)}
+
+    # ---- v0.8.0 Isolated Local AI Privacy Proxy & MCP Server Management APIs ----
+
+    @app.get("/api/gateway/status", dependencies=[Depends(_verify_token)])
+    def gateway_status_ep() -> dict:
+        return gateway_mgr.get_status()
+
+    @app.post("/api/gateway/config", dependencies=[Depends(_verify_token)])
+    def gateway_update_config_ep(cfg: GatewayConfig) -> dict:
+        try:
+            return gateway_mgr.update_config(cfg)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/gateway/start", dependencies=[Depends(_verify_token)])
+    def gateway_start_ep() -> dict:
+        try:
+            return gateway_mgr.start()
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/gateway/stop", dependencies=[Depends(_verify_token)])
+    def gateway_stop_ep() -> dict:
+        return gateway_mgr.stop()
+
+    @app.get("/api/gateway/audit", dependencies=[Depends(_verify_token)])
+    def gateway_audit_ep(limit: int = 80) -> dict:
+        return {"entries": [e.model_dump() for e in gateway_mgr.audit_log.list_entries(limit=limit)]}
+
+    @app.post("/api/gateway/audit/clear", dependencies=[Depends(_verify_token)])
+    def gateway_audit_clear_ep() -> dict:
+        return {"cleared": gateway_mgr.audit_log.clear()}
+
+    # Background idle-memory watchdog for tray-resident mode:
+    # releases heavy OCR & PDF image caches after 180s of idle time while keeping clipboard firewall instant.
+    def _idle_memory_watchdog() -> None:
+        while True:
+            time.sleep(60.0)
+            try:
+                with jobs_lock:
+                    has_running = any(j.get("status") == "running" for j in jobs.values())
+                if not has_running and (time.monotonic() - last_heavy_activity[0]) >= 180.0:
+                    release_ocr_memory()
+                    clear_pdf_ocr_cache()
+                    trim_working_set()
+                    last_heavy_activity[0] = time.monotonic()
+            except Exception:
+                pass
+
+    threading.Thread(target=_idle_memory_watchdog, name="maskdesk-idle-trim", daemon=True).start()
+
     return app
 
 
@@ -991,7 +1162,23 @@ def main() -> None:
     parser.add_argument("--db", default="maskdesk_vault.db")
     parser.add_argument("--model-dir", default=None)
     parser.add_argument("--token", default=None, help="Session token (auto-generated if 'auto')")
+    parser.add_argument(
+        "--mcp-stdio",
+        action="store_true",
+        help="Run as MCP stdio bridge forwarding to local MaskDesk Privacy Gateway",
+    )
+    parser.add_argument(
+        "--gateway-url",
+        default="http://127.0.0.1:18765/mcp",
+        help="Target MaskDesk MCP HTTP URL when --mcp-stdio is set",
+    )
     args = parser.parse_args()
+
+    if args.mcp_stdio:
+        from maskdesk.mcp_stdio import run_mcp_stdio_bridge
+
+        run_mcp_stdio_bridge(args.gateway_url)
+        return
 
     port = _pick_free_port() if args.port == 0 else args.port
     token = secrets.token_hex(16) if args.token == "auto" else args.token

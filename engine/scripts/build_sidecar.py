@@ -52,6 +52,8 @@ def main() -> None:
         "uvicorn.lifespan.on",
         "--hidden-import",
         "uvicorn.lifespan.off",
+        "--hidden-import",
+        "maskdesk.mcp_stdio",
         "--exclude-module",
         "onnx",
         "--exclude-module",

@@ -1,18 +1,57 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::thread;
+use std::time::Duration;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{Emitter, Manager, RunEvent, State, WindowEvent};
+use tauri::{
+    Emitter, LogicalPosition, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder,
+    WindowEvent,
+};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
+
+#[cfg(target_os = "windows")]
+mod win_focus {
+    use std::ffi::c_void;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetForegroundWindow() -> *mut c_void;
+        fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
+        fn IsWindow(hwnd: *mut c_void) -> i32;
+    }
+
+    pub fn capture_foreground() -> isize {
+        unsafe { GetForegroundWindow() as isize }
+    }
+
+    pub fn restore_foreground(hwnd_raw: isize) {
+        if hwnd_raw != 0 {
+            unsafe {
+                let hwnd = hwnd_raw as *mut c_void;
+                if IsWindow(hwnd) != 0 {
+                    let _ = SetForegroundWindow(hwnd);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+mod win_focus {
+    pub fn capture_foreground() -> isize {
+        0
+    }
+    pub fn restore_foreground(_hwnd_raw: isize) {}
+}
 
 #[derive(Clone, Serialize)]
 pub struct EngineInfo {
@@ -22,14 +61,175 @@ pub struct EngineInfo {
     pub error: Option<String>,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+pub struct FirewallRuntimeState {
+    pub active_project_id: String,
+    pub active_project_name: String,
+    pub firewall_mode: String,
+    pub silent_mode: bool,
+    pub preserve_macro_location: bool,
+}
+
+impl Default for FirewallRuntimeState {
+    fn default() -> Self {
+        Self {
+            active_project_id: "__ephemeral__".to_string(),
+            active_project_name: "临时会话（用完即焚）".to_string(),
+            firewall_mode: "smart".to_string(),
+            silent_mode: false,
+            preserve_macro_location: true,
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ToastPayload {
+    pub project_label: String,
+    pub message: String,
+    pub kind: String,
+}
+
 struct EngineProcess(Mutex<Option<Child>>);
 struct InitialOpenFiles(Mutex<Vec<String>>);
 struct QuittingFlag(AtomicBool);
 struct QuitOnCloseFlag(AtomicBool);
+struct PreviousFocusHwnd(AtomicIsize);
+struct FirewallStateHolder(Mutex<FirewallRuntimeState>);
+struct LatestToastHolder(Mutex<Option<ToastPayload>>);
+struct ToastGen(AtomicU64);
 
 #[tauri::command]
 fn set_quit_on_close(state: State<'_, QuitOnCloseFlag>, quit_on_close: bool) {
     state.0.store(quit_on_close, Ordering::SeqCst);
+}
+
+#[tauri::command]
+fn get_firewall_state(state: State<'_, FirewallStateHolder>) -> FirewallRuntimeState {
+    state
+        .0
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+fn update_firewall_state(
+    app: tauri::AppHandle,
+    state: State<'_, FirewallStateHolder>,
+    next: FirewallRuntimeState,
+) {
+    if let Ok(mut guard) = state.0.lock() {
+        *guard = next.clone();
+    }
+    if let Some(tray) = app.tray_by_id("main-tray") {
+        let mode_label = if next.firewall_mode == "strict" {
+            "精准词库"
+        } else {
+            "智能平衡"
+        };
+        let tip = format!(
+            "MaskDesk 隐私防火墙 · {}（{}）",
+            next.active_project_name, mode_label
+        );
+        let _ = tray.set_tooltip(Some(tip));
+    }
+    let _ = app.emit("maskdesk://firewall-state-changed", next);
+}
+
+#[tauri::command]
+fn hide_hud_and_restore_focus(app: tauri::AppHandle, prev: State<'_, PreviousFocusHwnd>) {
+    if let Some(win) = app.get_webview_window("hud") {
+        let _ = win.hide();
+    }
+    let hwnd = prev.0.swap(0, Ordering::SeqCst);
+    if hwnd != 0 {
+        win_focus::restore_foreground(hwnd);
+    }
+}
+
+#[tauri::command]
+fn open_main_window_cmd(app: tauri::AppHandle) {
+    show_main_window(&app);
+}
+
+#[tauri::command]
+fn get_latest_toast(state: State<'_, LatestToastHolder>) -> Option<ToastPayload> {
+    state.0.lock().ok().and_then(|g| g.clone())
+}
+
+#[tauri::command]
+fn show_native_toast(
+    app: tauri::AppHandle,
+    toast_state: State<'_, LatestToastHolder>,
+    toast_gen: State<'_, ToastGen>,
+    project_label: String,
+    message: String,
+    kind: Option<String>,
+) {
+    let payload = ToastPayload {
+        project_label,
+        message,
+        kind: kind.unwrap_or_else(|| "success".to_string()),
+    };
+    if let Ok(mut guard) = toast_state.0.lock() {
+        *guard = Some(payload.clone());
+    }
+
+    let win = if let Some(existing) = app.get_webview_window("toast") {
+        existing
+    } else {
+        match WebviewWindowBuilder::new(&app, "toast", WebviewUrl::App("index.html?view=toast".into()))
+            .title("MaskDesk Toast")
+            .inner_size(420.0, 80.0)
+            .resizable(false)
+            .decorations(false)
+            .transparent(true)
+            .shadow(false)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .focused(false)
+            .focusable(false)
+            .visible(false)
+            .build()
+        {
+            Ok(w) => {
+                let _ = w.set_ignore_cursor_events(true);
+                w
+            }
+            Err(_) => return,
+        }
+    };
+
+    // Position at bottom-right above Windows taskbar without ever stealing focus
+    if let Ok(Some(monitor)) = win.primary_monitor() {
+        let scale = monitor.scale_factor();
+        let size = monitor.size();
+        let pos = monitor.position();
+        let logical_w = (size.width as f64) / scale;
+        let logical_h = (size.height as f64) / scale;
+        let origin_x = (pos.x as f64) / scale;
+        let origin_y = (pos.y as f64) / scale;
+        let x = origin_x + (logical_w - 440.0).max(16.0);
+        let y = origin_y + (logical_h - 132.0).max(16.0);
+        let _ = win.set_position(LogicalPosition::new(x, y));
+    }
+
+    let _ = win.set_ignore_cursor_events(true);
+    let _ = win.show();
+    let _ = app.emit_to("toast", "maskdesk://toast-show", payload);
+
+    let gen = toast_gen.0.fetch_add(1, Ordering::SeqCst) + 1;
+    let app_clone = app.clone();
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(2600));
+        if let Some(tg) = app_clone.try_state::<ToastGen>() {
+            if tg.0.load(Ordering::SeqCst) == gen {
+                if let Some(w) = app_clone.get_webview_window("toast") {
+                    let _ = w.hide();
+                }
+            }
+        }
+    });
 }
 
 #[tauri::command]
@@ -124,6 +324,77 @@ fn show_main_window(app: &tauri::AppHandle) {
         let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();
+    }
+}
+
+fn show_hud_window(app: &tauri::AppHandle) {
+    // Capture the active external window HWND right before showing the HUD so we can return focus cleanly
+    if let Some(prev) = app.try_state::<PreviousFocusHwnd>() {
+        let already_visible = app
+            .get_webview_window("hud")
+            .and_then(|w| w.is_visible().ok())
+            .unwrap_or(false);
+        if !already_visible {
+            let hwnd = win_focus::capture_foreground();
+            prev.0.store(hwnd, Ordering::SeqCst);
+        }
+    }
+
+    let win = if let Some(existing) = app.get_webview_window("hud") {
+        existing
+    } else {
+        match WebviewWindowBuilder::new(app, "hud", WebviewUrl::App("index.html?view=hud".into()))
+            .title("MaskDesk 快捷脱敏")
+            .inner_size(600.0, 440.0)
+            .resizable(false)
+            .decorations(false)
+            .transparent(true)
+            .shadow(true)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .center()
+            .visible(false)
+            .build()
+        {
+            Ok(w) => {
+                // Hide HUD instead of destroying if user somehow closes it
+                let app_for_close = app.clone();
+                w.on_window_event(move |ev| {
+                    if let WindowEvent::CloseRequested { api, .. } = ev {
+                        api.prevent_close();
+                        if let Some(hw) = app_for_close.get_webview_window("hud") {
+                            let _ = hw.hide();
+                        }
+                    }
+                });
+                w
+            }
+            Err(err) => {
+                eprintln!("[MaskDesk] Failed to create HUD window: {err}");
+                show_main_window(app);
+                let _ = app.emit("maskdesk://quick-mask", ());
+                return;
+            }
+        }
+    };
+
+    let _ = win.center();
+    let _ = win.show();
+    let _ = win.set_focus();
+    let _ = app.emit_to("hud", "maskdesk://hud-open", ());
+}
+
+fn trigger_quick_mask(app: &tauri::AppHandle) {
+    let silent = app
+        .try_state::<FirewallStateHolder>()
+        .and_then(|s| s.0.lock().ok().map(|g| g.silent_mode))
+        .unwrap_or(false);
+    if silent {
+        // Silent instant mode: never wake main window or steal focus!
+        let _ = app.emit_to("main", "maskdesk://silent-mask", ());
+    } else {
+        // Independent lightweight HUD: never wakes the full main window!
+        show_hud_window(app);
     }
 }
 
@@ -351,28 +622,44 @@ pub fn run() {
             app.manage(info);
             app.manage(InitialOpenFiles(Mutex::new(initial_files)));
             app.manage(QuittingFlag(AtomicBool::new(false)));
-            app.manage(QuitOnCloseFlag(AtomicBool::new(true)));
+            // v0.7.0 default: stay resident in system tray so Ctrl+Shift+M / R work all day
+            app.manage(QuitOnCloseFlag(AtomicBool::new(false)));
+            app.manage(PreviousFocusHwnd(AtomicIsize::new(0)));
+            app.manage(FirewallStateHolder(Mutex::new(FirewallRuntimeState::default())));
+            app.manage(LatestToastHolder(Mutex::new(None)));
+            app.manage(ToastGen(AtomicU64::new(0)));
 
-            // System Tray icon + menu for instant clipboard workflow
-            let open_item = MenuItem::with_id(app, "open", "打开 MaskDesk 主窗口", true, None::<&str>)?;
-            let mask_item = MenuItem::with_id(app, "quick_mask", "快捷脱敏剪贴板 (Ctrl+Shift+M)", true, None::<&str>)?;
-            let restore_item = MenuItem::with_id(app, "quick_restore", "快捷还原剪贴板 (Ctrl+Shift+R)", true, None::<&str>)?;
-            let quit_item = MenuItem::with_id(app, "quit", "彻底退出 MaskDesk", true, None::<&str>)?;
+            // System Tray icon + menu for high-frequency clipboard privacy firewall
+            let open_item =
+                MenuItem::with_id(app, "open", "打开 MaskDesk 主窗口", true, None::<&str>)?;
+            let mask_item = MenuItem::with_id(
+                app,
+                "quick_mask",
+                "快捷脱敏剪贴板 (Ctrl+Shift+M)",
+                true,
+                None::<&str>,
+            )?;
+            let restore_item = MenuItem::with_id(
+                app,
+                "quick_restore",
+                "快捷还原剪贴板 (Ctrl+Shift+R)",
+                true,
+                None::<&str>,
+            )?;
+            let quit_item =
+                MenuItem::with_id(app, "quit", "彻底退出 MaskDesk", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&open_item, &mask_item, &restore_item, &quit_item])?;
 
             if let Some(icon) = app.default_window_icon().cloned() {
-                let _ = TrayIconBuilder::new()
+                let _ = TrayIconBuilder::with_id("main-tray")
                     .icon(icon)
-                    .tooltip("MaskDesk 净文脱敏工坊（离线运行中）")
+                    .tooltip("MaskDesk 隐私防火墙（托盘常驻中）")
                     .menu(&menu)
                     .on_menu_event(|app_handle, event| match event.id.as_ref() {
                         "open" => show_main_window(app_handle),
-                        "quick_mask" => {
-                            show_main_window(app_handle);
-                            let _ = app_handle.emit("maskdesk://quick-mask", ());
-                        }
+                        "quick_mask" => trigger_quick_mask(app_handle),
                         "quick_restore" => {
-                            let _ = app_handle.emit("maskdesk://quick-restore", ());
+                            let _ = app_handle.emit_to("main", "maskdesk://silent-restore", ());
                         }
                         "quit" => {
                             if let Some(q) = app_handle.try_state::<QuittingFlag>() {
@@ -395,33 +682,37 @@ pub fn run() {
                     .build(app);
             }
 
-            // Global shortcuts: Ctrl+Shift+M (Quick Mask) & Ctrl+Shift+R (Quick Restore)
+            // Global shortcuts: Ctrl+Shift+M (Quick Mask HUD / Silent) & Ctrl+Shift+R (Silent Restore + Toast)
             let sc_mask = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyM);
-            let sc_restore = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyR);
+            let sc_restore =
+                Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyR);
 
             let _ = app.global_shortcut().on_shortcut(sc_mask, |app_handle, _sc, ev| {
                 if ev.state() == ShortcutState::Pressed {
-                    show_main_window(app_handle);
-                    let _ = app_handle.emit("maskdesk://quick-mask", ());
+                    trigger_quick_mask(app_handle);
                 }
             });
-            let _ = app.global_shortcut().on_shortcut(sc_restore, |app_handle, _sc, ev| {
-                if ev.state() == ShortcutState::Pressed {
-                    let _ = app_handle.emit("maskdesk://quick-restore", ());
-                }
-            });
+            let _ = app
+                .global_shortcut()
+                .on_shortcut(sc_restore, |app_handle, _sc, ev| {
+                    if ev.state() == ShortcutState::Pressed {
+                        let _ = app_handle.emit_to("main", "maskdesk://silent-restore", ());
+                    }
+                });
 
             Ok(())
         })
         .on_window_event(|window, event| {
-            // Default behaviour: clicking [X] fully exits MaskDesk and frees 100% of engine RAM.
-            // The user can explicitly switch on "关闭时最小化到托盘" in Settings (default OFF).
+            // Only apply close-to-tray policy on the main window
+            if window.label() != "main" {
+                return;
+            }
             if let WindowEvent::CloseRequested { api, .. } = event {
                 let quit_on_close = window
                     .app_handle()
                     .try_state::<QuitOnCloseFlag>()
                     .map(|q| q.0.load(Ordering::SeqCst))
-                    .unwrap_or(true);
+                    .unwrap_or(false);
                 if !quit_on_close {
                     api.prevent_close();
                     let _ = window.hide();
@@ -438,7 +729,13 @@ pub fn run() {
             take_initial_open_files,
             quit_app,
             set_quit_on_close,
-            open_in_explorer
+            open_in_explorer,
+            get_firewall_state,
+            update_firewall_state,
+            hide_hud_and_restore_focus,
+            open_main_window_cmd,
+            show_native_toast,
+            get_latest_toast
         ])
         .build(tauri::generate_context!())
         .expect("error while building MaskDesk tauri application");
