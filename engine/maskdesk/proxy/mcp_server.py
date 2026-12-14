@@ -140,6 +140,13 @@ def validate_sandbox_path(
             "MCP 文件沙箱尚未配置授权工作目录：请先在 MaskDesk「隐私代理 & MCP」页添加允许访问的文件夹。"
         )
 
+    # Red-team v0.8.1: reject control characters and Windows NTFS Alternate Data Streams (e.g. file.txt:evil.exe)
+    if any(ord(ch) < 32 for ch in raw_path):
+        raise SandboxViolationError("安全黑名单拦截：文件路径包含非法控制字符")
+    tail_after_drive = raw_path[2:] if len(raw_path) >= 2 and raw_path[0].isalpha() and raw_path[1] == ":" else raw_path
+    if ":" in tail_after_drive:
+        raise SandboxViolationError("安全黑名单拦截：禁止访问 Windows NTFS 备用数据流（含非法冒号路径）")
+
     resolved = Path(raw_path).expanduser().resolve(strict=False)
 
     sensitive_reason = _is_sensitive_path(resolved, vault_dir=vault_dir)
@@ -326,7 +333,13 @@ class MaskDeskMcpHandler:
             return {"jsonrpc": "2.0", "id": req_id, "result": {}}
 
         if method == "tools/list":
-            return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": MCP_TOOLS_SCHEMA}}
+            cfg = self._get_config()
+            tools = [
+                t
+                for t in MCP_TOOLS_SCHEMA
+                if cfg.mcp_allow_restore_text or t["name"] != "restore_text"
+            ]
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": tools}}
 
         if method == "tools/call":
             tool_name = str(params.get("name") or "")
@@ -372,11 +385,11 @@ class MaskDeskMcpHandler:
                         "ephemeral": True,
                     }
                 ]
-                for p in projects:
+                for idx, p in enumerate(projects, start=1):
                     items.append(
                         {
                             "id": p.id,
-                            "name": p.name,
+                            "name": p.name if cfg.mcp_expose_project_names else f"项目_{idx:02d}",
                             "entity_count": p.entity_count,
                             "ephemeral": False,
                         }
@@ -389,7 +402,11 @@ class MaskDeskMcpHandler:
                     project_name=self._resolve_project_id(cfg.default_project_id)[1],
                     status="proxied",
                     latency_ms=int((time.perf_counter() - t0) * 1000),
-                    detail=f"返回 {len(items)} 个项目元信息（零明文暴露）",
+                    detail=(
+                        f"返回 {len(items)} 个项目元信息（已匿名化项目名称，零明文暴露）"
+                        if not cfg.mcp_expose_project_names
+                        else f"返回 {len(items)} 个项目元信息"
+                    ),
                 )
                 return {"projects": items, "default_project_id": cfg.default_project_id}, False
 
@@ -530,6 +547,11 @@ class MaskDeskMcpHandler:
                 }, False
 
             if tool_name == "restore_text":
+                if not cfg.mcp_allow_restore_text:
+                    raise SandboxViolationError(
+                        "安全策略已拦截 restore_text：为防止间接提示词注入反套加密库真名，默认禁止向模型上下文返回还原明文。"
+                        "请改用 restore_write_file 直接在本地还原写盘；若使用纯本地离线模型，可在「隐私代理 & MCP」设置中手动开启。"
+                    )
                 text = str(args.get("text") or "")
                 res = self.firewall.restore(project_id=pid, text=text)
                 self.audit_log.record(

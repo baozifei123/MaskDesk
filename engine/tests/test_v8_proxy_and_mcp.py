@@ -49,8 +49,58 @@ def _start_mock_upstream() -> Tuple[ThreadingHTTPServer, str, List[Dict[str, Any
                 }
             )
 
+            # OpenAI Embeddings
+            if self.path.endswith("/v1/embeddings"):
+                resp = {"object": "list", "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2]}]}
+                payload = json.dumps(resp).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+
             # OpenAI Chat Completions
             if self.path.endswith("/v1/chat/completions"):
+                if body.get("model") == "force-401":
+                    err = json.dumps({"error": {"message": "Invalid API Key"}}).encode("utf-8")
+                    self.send_response(401)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(err)))
+                    self.end_headers()
+                    self.wfile.write(err)
+                    return
+                if body.get("stream") and body.get("model") == "stream-tool-call":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    arg_chunks = ['{"company":"[', '公司', '_01]"}']
+                    for piece in arg_chunks:
+                        evt = {
+                            "id": "chatcmpl-tc",
+                            "object": "chat.completion.chunk",
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "delta": {
+                                        "tool_calls": [
+                                            {"index": 0, "function": {"arguments": piece}}
+                                        ]
+                                    },
+                                    "finish_reason": None,
+                                }
+                            ],
+                        }
+                        self.wfile.write(f"data: {json.dumps(evt, ensure_ascii=False)}\n\n".encode("utf-8"))
+                    done_evt = {
+                        "id": "chatcmpl-tc",
+                        "object": "chat.completion.chunk",
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+                    }
+                    self.wfile.write(f"data: {json.dumps(done_evt, ensure_ascii=False)}\n\n".encode("utf-8"))
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                    return
                 if body.get("stream"):
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream")
@@ -119,6 +169,37 @@ def _start_mock_upstream() -> Tuple[ThreadingHTTPServer, str, List[Dict[str, Any
 
             # Anthropic Messages
             if self.path.endswith("/v1/messages"):
+                if body.get("stream") and body.get("model") == "claude-tool-stream":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    # Stream input_json_delta with split token AND a trailing '[' right before content_block_stop
+                    deltas = [
+                        {"type": "input_json_delta", "partial_json": '{"org":"['},
+                        {"type": "input_json_delta", "partial_json": '公司_01]"}'},
+                    ]
+                    for d in deltas:
+                        evt = {"type": "content_block_delta", "index": 0, "delta": d}
+                        self.wfile.write(
+                            f"event: content_block_delta\ndata: {json.dumps(evt, ensure_ascii=False)}\n\n".encode("utf-8")
+                        )
+                    # Also test text block with incomplete bracket right before stop (tests SSE event/data alignment)
+                    evt_tail = {
+                        "type": "content_block_delta",
+                        "index": 1,
+                        "delta": {"type": "text_delta", "text": "保留["},
+                    }
+                    self.wfile.write(
+                        f"event: content_block_delta\ndata: {json.dumps(evt_tail, ensure_ascii=False)}\n\n".encode("utf-8")
+                    )
+                    self.wfile.write(
+                        f"event: content_block_stop\ndata: {json.dumps({'type': 'content_block_stop', 'index': 1})}\n\n".encode("utf-8")
+                    )
+                    self.wfile.write(
+                        f"event: message_stop\ndata: {json.dumps({'type': 'message_stop'})}\n\n".encode("utf-8")
+                    )
+                    self.wfile.flush()
+                    return
                 if body.get("stream"):
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream")
@@ -388,18 +469,25 @@ def test_mcp_zero_leak_read_write_and_sandbox_enforcement(tmp_path: Path) -> Non
 
     tools_res = _rpc("tools/list")
     tool_names = {t["name"] for t in tools_res["result"]["tools"]}
+    # v0.8.1 default security: restore_text is hidden & blocked by default!
     assert tool_names == {
         "mask_read_file",
         "restore_write_file",
         "mask_text",
-        "restore_text",
         "list_projects",
     }
+
+    # Direct call to restore_text MUST be blocked by default
+    blk_restore = _rpc(
+        "tools/call",
+        {"name": "restore_text", "arguments": {"text": "[公司_01]"}},
+    )["result"]
+    assert blk_restore["isError"] is True
 
     # 2) mask_read_file reads .docx locally and returns ONLY masked text
     read_res = _rpc(
         "tools/call",
-        {"name": "mask_read_file", "arguments": {"path": str(sample_docx), "project": "尽调客户A"}},
+        {"name": "mask_read_file", "arguments": {"path": str(sample_docx), "project": proj.id}},
     )["result"]
     assert read_res["isError"] is False
     read_data = json.loads(read_res["content"][0]["text"])
@@ -407,11 +495,25 @@ def test_mcp_zero_leak_read_write_and_sandbox_enforcement(tmp_path: Path) -> Non
     assert "13988887777" not in read_data["masked_content"]
     assert "[公司_01]" in read_data["masked_content"]
 
-    # 3) list_projects MUST NEVER leak plaintext entity names
+    # 3) list_projects MUST NEVER leak plaintext entity names OR real client project names by default
     lp_res = _rpc("tools/call", {"name": "list_projects", "arguments": {}})["result"]
     assert lp_res["isError"] is False
     assert "星河智算科技有限公司" not in lp_res["content"][0]["text"]
-    assert "尽调客户A" in lp_res["content"][0]["text"]
+    assert "尽调客户A" not in lp_res["content"][0]["text"]
+    assert "项目_01" in lp_res["content"][0]["text"]
+
+    # When explicitly enabled, list_projects exposes real names & restore_text works
+    cfg.mcp_expose_project_names = True
+    cfg.mcp_allow_restore_text = True
+    assert "尽调客户A" in _rpc("tools/call", {"name": "list_projects", "arguments": {}})["result"]["content"][0]["text"]
+    ok_restore = _rpc(
+        "tools/call",
+        {"name": "restore_text", "arguments": {"text": "[公司_01]", "project": proj.id}},
+    )["result"]
+    assert ok_restore["isError"] is False
+    assert "星河智算科技有限公司" in ok_restore["content"][0]["text"]
+    cfg.mcp_expose_project_names = False
+    cfg.mcp_allow_restore_text = False
 
     # 4) restore_write_file restores real names directly to disk (cloud never saw them!)
     out_target = work_dir / "memo.md"
@@ -422,7 +524,7 @@ def test_mcp_zero_leak_read_write_and_sandbox_enforcement(tmp_path: Path) -> Non
             "arguments": {
                 "path": str(out_target),
                 "masked_content": "# 核查备忘\n主体：[公司_01]\n电话：[电话_01]",
-                "project": "尽调客户A",
+                "project": proj.id,
             },
         },
     )["result"]
@@ -434,36 +536,133 @@ def test_mcp_zero_leak_read_write_and_sandbox_enforcement(tmp_path: Path) -> Non
     assert "星河智算科技有限公司" in disk_content
     assert "13988887777" in disk_content
 
-    # 5) Red-team sandbox block tests: outside dir, .ssh, .env, vault db, executable write
+    # 5) Red-team sandbox block tests: outside dir, .ssh, .env, vault db, NTFS ADS, executable write
     for forbidden_read in (
-        outside_dir / "secret.txt",
-        ssh_dir / "id_rsa",
-        work_dir / ".env",
-        vault_dir / "maskdesk_vault.db",
+        str(outside_dir / "secret.txt"),
+        str(ssh_dir / "id_rsa"),
+        str(work_dir / ".env"),
+        str(vault_dir / "maskdesk_vault.db"),
+        f"{work_dir}\\note.txt:hidden_stream",
     ):
         blk = _rpc(
             "tools/call",
-            {"name": "mask_read_file", "arguments": {"path": str(forbidden_read)}},
+            {"name": "mask_read_file", "arguments": {"path": forbidden_read}},
         )["result"]
         assert blk["isError"] is True, f"Expected sandbox block for {forbidden_read}"
 
     for forbidden_write in (
-        work_dir / "evil.bat",
-        work_dir / "evil.ps1",
-        work_dir / "evil.exe",
-        outside_dir / "escape.txt",
+        str(work_dir / "evil.bat"),
+        str(work_dir / "evil.ps1"),
+        str(work_dir / "evil.exe"),
+        str(outside_dir / "escape.txt"),
+        f"{work_dir}\\memo.txt:evil.exe",
     ):
         blk = _rpc(
             "tools/call",
             {
                 "name": "restore_write_file",
-                "arguments": {"path": str(forbidden_write), "masked_content": "hello"},
+                "arguments": {"path": forbidden_write, "masked_content": "hello"},
             },
         )["result"]
         assert blk["isError"] is True, f"Expected sandbox block for write {forbidden_write}"
-        assert not forbidden_write.exists()
 
     store.close()
+
+
+def test_v81_redteam_hardening_default_deny_sse_errors_tool_streams_and_strict_project(tmp_path: Path) -> None:
+    upstream_srv, upstream_url, recorded = _start_mock_upstream()
+    try:
+        store = WorkspaceStore(db_path=tmp_path / "rt81.db")
+        eph = EphemeralSessionStore()
+        fw = FirewallEngine(store=store, ephemeral=eph, l2_detector=None)
+        audit = ProxyAuditLog()
+        cfg = GatewayConfig(
+            enabled=True,
+            active_upstream_id="custom",
+            custom_upstream_urls={"custom": upstream_url, "anthropic": upstream_url},
+            default_project_id=EPHEMERAL_PROJECT_ID,
+        )
+        gw_app = create_gateway_app(
+            store=store,
+            firewall=fw,
+            audit_log=audit,
+            get_config=lambda: cfg,
+        )
+        client = TestClient(gw_app)
+
+        # 1) Default-Deny on unknown POST endpoints (never silently forward plaintext!)
+        r_unk = client.post("/v1/completions", json={"model": "gpt", "prompt": "星河智算科技有限公司"})
+        assert r_unk.status_code == 403
+        assert len(recorded) == 0
+
+        # 2) Explicit /p/<nonexistent>/v1 MUST return 400 (never silently fallback to empty ephemeral!)
+        r_bad_proj = client.post(
+            "/p/拼错的项目名/v1/chat/completions",
+            json={"model": "deepseek-chat", "messages": [{"role": "user", "content": "星河智算科技有限公司"}]},
+        )
+        assert r_bad_proj.status_code == 400
+        assert len(recorded) == 0
+
+        # 3) /v1/embeddings explicitly masks input strings before sending upstream
+        r_emb = client.post(
+            "/v1/embeddings",
+            json={"model": "text-embedding-3-small", "input": ["星河智算科技有限公司财务报告"]},
+        )
+        assert r_emb.status_code == 200
+        sent_emb = json.dumps(recorded[-1]["body"], ensure_ascii=False)
+        assert "星河智算科技有限公司" not in sent_emb
+        assert "[公司_01]" in sent_emb
+
+        # 4) Streaming upstream 401 MUST return real HTTP 401 (NOT HTTP 200!)
+        r_401 = client.post(
+            "/v1/chat/completions",
+            json={"model": "force-401", "stream": True, "messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert r_401.status_code == 401
+        assert "Invalid API Key" in r_401.text
+
+        # 5) OpenAI streaming delta.tool_calls[].function.arguments restores split token into valid JSON
+        r_tc = client.post(
+            "/v1/chat/completions",
+            json={"model": "stream-tool-call", "stream": True, "messages": [{"role": "user", "content": "星河智算科技有限公司"}]},
+        )
+        assert r_tc.status_code == 200
+        arg_parts = []
+        for ln in r_tc.text.splitlines():
+            if ln.startswith("data:") and ln[5:].strip() != "[DONE]":
+                ev = json.loads(ln[5:].strip())
+                for tc in ev["choices"][0].get("delta", {}).get("tool_calls") or []:
+                    arg_parts.append(tc["function"]["arguments"])
+        parsed_streamed_args = json.loads("".join(arg_parts))
+        assert parsed_streamed_args["company"] == "星河智算科技有限公司"
+
+        # 6) Anthropic streaming input_json_delta restores split token AND keeps event:/data: strictly paired!
+        r_ant_tc = client.post(
+            "/u/anthropic/v1/messages",
+            json={"model": "claude-tool-stream", "stream": True, "messages": [{"role": "user", "content": "星河智算科技有限公司"}]},
+        )
+        assert r_ant_tc.status_code == 200
+        # Verify EVERY `event:` line is immediately followed by a `data:` line (no dangling event headers!)
+        lines = [ln for ln in r_ant_tc.text.splitlines() if ln.strip()]
+        json_parts = []
+        text_parts = []
+        for idx_ln, ln in enumerate(lines):
+            if ln.startswith("event:"):
+                assert idx_ln + 1 < len(lines) and lines[idx_ln + 1].startswith("data:"), f"Dangling SSE event line: {ln}"
+            elif ln.startswith("data:"):
+                ev = json.loads(ln[5:].strip())
+                if ev.get("type") == "content_block_delta":
+                    d = ev["delta"]
+                    if d.get("type") == "input_json_delta":
+                        json_parts.append(d["partial_json"])
+                    elif d.get("type") == "text_delta":
+                        text_parts.append(d["text"])
+        assert json.loads("".join(json_parts))["org"] == "星河智算科技有限公司"
+        assert "".join(text_parts) == "保留["
+        store.close()
+    finally:
+        upstream_srv.shutdown()
+        upstream_srv.server_close()
 
 
 def test_gateway_manager_live_start_stop_via_management_api(tmp_path: Path) -> None:

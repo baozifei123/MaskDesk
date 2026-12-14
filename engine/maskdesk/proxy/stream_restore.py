@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 from typing import Dict, List, Sequence, Tuple
 
@@ -74,8 +75,14 @@ class StreamingTokenRestorer:
     (e.g. `[1]`, `[0, 1]`, markdown links) immediately with minimal buffering.
     """
 
-    def __init__(self, mappings: Sequence[EntityMapping]) -> None:
+    def __init__(
+        self,
+        mappings: Sequence[EntityMapping],
+        *,
+        json_string_escape: bool = False,
+    ) -> None:
         self._exact, self._normalized = build_lenient_restore_map(mappings)
+        self._json_string_escape = json_string_escape
         self._buf: str = ""
         self.replaced_count: int = 0
         # Collect valid starting characters right after '[' / '【' for ultra-fast early flush
@@ -165,12 +172,17 @@ class StreamingTokenRestorer:
         self.replaced_count += hits
         return restored
 
+    def _format_replacement(self, orig: str) -> str:
+        if self._json_string_escape:
+            return json.dumps(orig, ensure_ascii=False)[1:-1]
+        return orig
+
     def _try_restore_segment(self, segment: str) -> Tuple[str, int]:
         if segment in self._exact:
-            return self._exact[segment], 1
+            return self._format_replacement(self._exact[segment]), 1
         m = _LENIENT_TOKEN_RE.fullmatch(segment)
         if m:
             key = _normalize_token_key(m.group(1), m.group(2), m.group(3))
             if key in self._normalized:
-                return self._normalized[key], 1
+                return self._format_replacement(self._normalized[key]), 1
         return segment, 0

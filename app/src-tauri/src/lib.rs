@@ -340,8 +340,8 @@ fn show_hud_window(app: &tauri::AppHandle) {
         }
     }
 
-    let win = if let Some(existing) = app.get_webview_window("hud") {
-        existing
+    let (win, reused) = if let Some(existing) = app.get_webview_window("hud") {
+        (existing, true)
     } else {
         match WebviewWindowBuilder::new(app, "hud", WebviewUrl::App("index.html?view=hud".into()))
             .title("MaskDesk 快捷脱敏")
@@ -367,7 +367,7 @@ fn show_hud_window(app: &tauri::AppHandle) {
                         }
                     }
                 });
-                w
+                (w, false)
             }
             Err(err) => {
                 eprintln!("[MaskDesk] Failed to create HUD window: {err}");
@@ -381,7 +381,10 @@ fn show_hud_window(app: &tauri::AppHandle) {
     let _ = win.center();
     let _ = win.show();
     let _ = win.set_focus();
-    let _ = app.emit_to("hud", "maskdesk://hud-open", ());
+    // Only emit hud-open when reusing an already-mounted HUD window (new mount scans once automatically)
+    if reused {
+        let _ = app.emit_to("hud", "maskdesk://hud-open", ());
+    }
 }
 
 fn trigger_quick_mask(app: &tauri::AppHandle) {

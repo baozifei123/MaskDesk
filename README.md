@@ -15,10 +15,10 @@
 
 ## 下载与安装
 
-前往 [Releases](https://github.com/baozifei123/MaskDesk/releases/latest) 下载最新版本（当前为 **`v0.8.0`**）：
+前往 [Releases](https://github.com/baozifei123/MaskDesk/releases/latest) 下载最新版本（当前为 **`v0.8.1`**）：
 
-- **标准安装包**：`MaskDesk_0.8.0_x64-setup.exe`（双击安装，开箱即用，无需配置 Python 环境）
-- **免安装绿色便携版**：`MaskDesk_0.8.0_x64-portable.zip`（解压后直接运行 `MaskDesk.exe`）
+- **标准安装包**：`MaskDesk_0.8.1_x64-setup.exe`（双击安装，开箱即用，无需配置 Python 环境）
+- **免安装绿色便携版**：`MaskDesk_0.8.1_x64-portable.zip`（解压后直接运行 `MaskDesk.exe`）
 - 每个版本均附带 `SHA256SUMS.txt` 校验值，且由本仓库 [GitHub Actions](.github/workflows/release.yml) 公开构建。
 
 > Windows 首次运行未签名开源安装包时，SmartScreen 可能会弹出「Windows 已保护你的电脑」提示，点击「更多信息 → 仍要运行」即可。

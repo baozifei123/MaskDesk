@@ -122,6 +122,8 @@ export interface GatewayConfig {
   allow_multimodal_passthrough: boolean;
   mcp_enabled: boolean;
   mcp_allowed_dirs: string[];
+  mcp_allow_restore_text: boolean;
+  mcp_expose_project_names: boolean;
 }
 
 export interface GatewayStatus {

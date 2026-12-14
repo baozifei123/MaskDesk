@@ -624,10 +624,45 @@ export const PrivacyGatewayPanel: React.FC<PrivacyGatewayPanelProps> = ({
               )}
             </div>
 
+            <div className="mt-2.5 space-y-1.5 rounded-lg border border-stone-200 bg-white px-2.5 py-2 text-[11px]">
+              <label className="flex cursor-pointer items-center gap-2 text-stone-700">
+                <input
+                  type="checkbox"
+                  checked={Boolean(cfg.mcp_expose_project_names)}
+                  onChange={(e) =>
+                    void saveConfig(
+                      { mcp_expose_project_names: e.target.checked },
+                      e.target.checked
+                        ? "已允许 MCP list_projects 返回真实项目名称"
+                        : "已启用 MCP 项目名称匿名化（推荐）"
+                    )
+                  }
+                  className="h-3.5 w-3.5 accent-teal-700"
+                />
+                <span>允许向 MCP 暴露真实项目名称（默认关闭，以防向云端泄露客户名单）</span>
+              </label>
+              <label className="flex cursor-pointer items-center gap-2 text-stone-700">
+                <input
+                  type="checkbox"
+                  checked={Boolean(cfg.mcp_allow_restore_text)}
+                  onChange={(e) =>
+                    void saveConfig(
+                      { mcp_allow_restore_text: e.target.checked },
+                      e.target.checked
+                        ? "已开启 MCP restore_text（仅建议搭配本地离线模型使用）"
+                        : "已关闭 MCP restore_text（推荐，仅允许本地还原写盘）"
+                    )
+                  }
+                  className="h-3.5 w-3.5 accent-teal-700"
+                />
+                <span>允许 MCP restore_text 返回明文（默认关闭，仅限本地离线模型；云端请用 restore_write_file）</span>
+              </label>
+            </div>
+
             <div className="mt-2.5 flex items-start gap-1.5 text-[10px] text-stone-500">
               <ShieldCheck className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-600" />
               <span>
-                硬编码安全护栏：永不读取 <code>.ssh / .env / 密钥库 / 浏览器凭据</code>；永不写入 <code>.exe / .bat / .ps1 / .py</code> 等可执行后缀；默认输出 <code>_restored</code> 新文件。
+                硬编码安全护栏：永不读取 <code>.ssh / .env / 密钥库 / 浏览器凭据</code>；拦截 Windows NTFS 备用数据流；永不写入 <code>.exe / .bat / .ps1 / .py</code> 等可执行后缀；默认输出 <code>_restored</code> 新文件。
               </span>
             </div>
           </div>

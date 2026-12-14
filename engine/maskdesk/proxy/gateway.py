@@ -190,8 +190,8 @@ def _collect_request_texts(body: Dict[str, Any], protocol: str) -> List[str]:
                         except Exception:
                             texts.append(fn["arguments"])
 
-    # OpenAI Responses `input`
-    if protocol == "openai_responses" and "input" in body:
+    # OpenAI Responses `input` & Embeddings `input`
+    if protocol in ("openai_responses", "openai_embeddings") and "input" in body:
         inp = body["input"]
         if isinstance(inp, str):
             texts.append(inp)
@@ -272,7 +272,7 @@ def _mask_request_payload(
                             total += cnt
                             fn["arguments"] = new_s
 
-    if protocol == "openai_responses" and "input" in cloned:
+    if protocol in ("openai_responses", "openai_embeddings") and "input" in cloned:
         inp = cloned["input"]
         if isinstance(inp, str):
             cloned["input"], cnt = apply_replacements_to_text(inp, pairs)
@@ -376,11 +376,10 @@ def create_gateway_app(
     """
     gw = FastAPI(title="MaskDesk Local AI Privacy Gateway", docs_url=None, redoc_url=None, openapi_url=None)
 
-    def _resolve_project_id(ref: Optional[str]) -> Tuple[str, str]:
+    def _resolve_project_id(ref: Optional[str], *, strict: bool = False) -> Tuple[str, str]:
         cfg = get_config()
-        target = unquote(ref).strip() if ref else ""
-        if not target or target.lower() in ("default", "active"):
-            target = cfg.default_project_id
+        explicit = bool(ref and unquote(ref).strip() and unquote(ref).strip().lower() not in ("default", "active"))
+        target = unquote(ref).strip() if explicit else cfg.default_project_id
         if target in (EPHEMERAL_PROJECT_ID, "ephemeral", "temp", EPHEMERAL_PROJECT_NAME, "临时会话"):
             return EPHEMERAL_PROJECT_ID, EPHEMERAL_PROJECT_NAME
 
@@ -388,7 +387,12 @@ def create_gateway_app(
         for p in projects:
             if p.id == target or p.name == target:
                 return p.id, p.name
-        # Fallback cleanly to ephemeral if pinned project was deleted
+        if strict and explicit:
+            raise KeyError(
+                f"MaskDesk 隐私防火墙已拦截：未找到指定项目「{target}」。"
+                "为防止误退回空词库导致敏感信息泄露，已拒绝本次请求，请检查 URL 中的项目名称或 ID。"
+            )
+        # Fallback cleanly to ephemeral only when the saved default project was later deleted
         return EPHEMERAL_PROJECT_ID, EPHEMERAL_PROJECT_NAME
 
     mcp_handler = MaskDeskMcpHandler(
@@ -462,6 +466,8 @@ def create_gateway_app(
             return "openai_responses"
         if norm == "messages":
             return "anthropic"
+        if norm == "embeddings":
+            return "openai_embeddings"
         return None
 
     async def _proxy_request(
@@ -476,7 +482,23 @@ def create_gateway_app(
         upstream_ref = upstream_override or request.headers.get("x-maskdesk-upstream")
         project_ref = project_override or request.headers.get("x-maskdesk-project")
         upstream_id, upstream_base = cfg.resolve_upstream_url(upstream_ref)
-        pid, pname = _resolve_project_id(project_ref)
+        try:
+            pid, pname = _resolve_project_id(project_ref, strict=bool(project_ref))
+        except KeyError as exc:
+            err_msg = exc.args[0] if exc.args else str(exc)
+            audit_log.record(
+                protocol="anthropic" if _detect_protocol(v1_tail) == "anthropic" else "openai",
+                upstream_id=upstream_id,
+                project_id=str(project_ref or ""),
+                project_name=str(project_ref or "未知项目"),
+                status="error",
+                latency_ms=int((time.perf_counter() - t0) * 1000),
+                detail=err_msg,
+            )
+            return JSONResponse(
+                status_code=400,
+                content={"error": {"message": err_msg, "type": "maskdesk_project_not_found"}},
+            )
 
         # Forward only allowlisted auth/protocol headers; NEVER log or persist API keys
         fwd_headers: Dict[str, str] = {"content-type": "application/json"}
@@ -507,6 +529,33 @@ def create_gateway_app(
         protocol = _detect_protocol(v1_tail)
         model_name = str(body.get("model") or "")
         is_stream = bool(body.get("stream", False))
+
+        # Red-team v0.8.1 Default-Deny: NEVER silently forward unknown POST endpoints unmasked!
+        if protocol is None:
+            deny_msg = (
+                f"MaskDesk 隐私防火墙默认拒绝未受保护的 POST 端点 `/v1/{v1_tail}`，"
+                "以防明文绕过脱敏直发云端。当前支持：/v1/chat/completions、/v1/responses、/v1/messages、/v1/embeddings。"
+            )
+            audit_log.record(
+                protocol="openai",
+                upstream_id=upstream_id,
+                model=model_name,
+                project_id=pid,
+                project_name=pname,
+                status="blocked_sandbox",
+                latency_ms=int((time.perf_counter() - t0) * 1000),
+                detail=deny_msg,
+            )
+            return JSONResponse(
+                status_code=403,
+                content={
+                    "error": {
+                        "message": deny_msg,
+                        "type": "maskdesk_endpoint_blocked",
+                        "code": "unsupported_endpoint",
+                    }
+                },
+            )
 
         # Red-team Q1=A: Block unmasked image/file multimodal payloads by default
         if not cfg.allow_multimodal_passthrough and contains_multimodal_payload(body):
@@ -587,8 +636,58 @@ def create_gateway_app(
 
         audit_proto = "anthropic" if protocol == "anthropic" else "openai"
 
-        # Streaming SSE path
-        if is_stream and protocol is not None:
+        # Streaming SSE path (open upstream connection BEFORE returning StreamingResponse so 4xx/5xx status codes are preserved!)
+        if is_stream and protocol in ("openai", "openai_responses", "anthropic"):
+            stream_client = httpx.AsyncClient(timeout=httpx.Timeout(180.0, connect=20.0))
+            try:
+                up_req = stream_client.build_request(
+                    "POST",
+                    target_url,
+                    headers=fwd_headers,
+                    json=outbound_body,
+                )
+                up_resp = await stream_client.send(up_req, stream=True)
+            except httpx.HTTPError as exc:
+                await stream_client.aclose()
+                audit_log.record(
+                    protocol=audit_proto,
+                    upstream_id=upstream_id,
+                    model=model_name,
+                    project_id=pid,
+                    project_name=pname,
+                    status="error",
+                    stream=True,
+                    masked_count=masked_count,
+                    masked_entities=notices,
+                    latency_ms=int((time.perf_counter() - t0) * 1000),
+                    detail=f"连接上游失败：{exc}",
+                )
+                return JSONResponse(
+                    status_code=502,
+                    content={"error": {"message": f"MaskDesk 代理连接上游 {upstream_base} 失败：{exc}"}},
+                )
+
+            if up_resp.status_code >= 400:
+                err_bytes = await up_resp.aread()
+                err_ct = up_resp.headers.get("content-type", "application/json")
+                err_status = up_resp.status_code
+                await up_resp.aclose()
+                await stream_client.aclose()
+                audit_log.record(
+                    protocol=audit_proto,
+                    upstream_id=upstream_id,
+                    model=model_name,
+                    project_id=pid,
+                    project_name=pname,
+                    status="error",
+                    stream=True,
+                    masked_count=masked_count,
+                    masked_entities=notices,
+                    latency_ms=int((time.perf_counter() - t0) * 1000),
+                    detail=f"上游返回 HTTP {err_status}",
+                )
+                return Response(content=err_bytes, status_code=err_status, media_type=err_ct)
+
             audit_entry = audit_log.record(
                 protocol=audit_proto,
                 upstream_id=upstream_id,
@@ -604,11 +703,13 @@ def create_gateway_app(
             )
 
             async def _sse_generator() -> AsyncIterator[bytes]:
-                restorers: Dict[Tuple[Any, str], StreamingTokenRestorer] = {}
+                restorers: Dict[Tuple[Any, ...], StreamingTokenRestorer] = {}
 
-                def _get_restorer(key: Tuple[Any, str]) -> StreamingTokenRestorer:
+                def _get_restorer(key: Tuple[Any, ...], *, json_escape: bool = False) -> StreamingTokenRestorer:
                     if key not in restorers:
-                        restorers[key] = StreamingTokenRestorer(all_entities_for_restore)
+                        restorers[key] = StreamingTokenRestorer(
+                            all_entities_for_restore, json_string_escape=json_escape
+                        )
                     return restorers[key]
 
                 def _total_restored() -> int:
@@ -616,123 +717,154 @@ def create_gateway_app(
 
                 def _flush_synthetic_events() -> List[bytes]:
                     flushed_frames: List[bytes] = []
-                    for (idx, field), r in restorers.items():
+                    for key, r in restorers.items():
                         tail = r.flush()
                         if not tail:
                             continue
                         if protocol == "openai":
-                            frame = {
-                                "id": "maskdesk-flush",
-                                "object": "chat.completion.chunk",
-                                "choices": [{"index": idx, "delta": {field: tail}, "finish_reason": None}],
-                            }
+                            idx, field = key[0], key[1]
+                            if field == "tool_call":
+                                tc_idx = key[2]
+                                frame = {
+                                    "id": "maskdesk-flush",
+                                    "object": "chat.completion.chunk",
+                                    "choices": [
+                                        {
+                                            "index": idx,
+                                            "delta": {
+                                                "tool_calls": [
+                                                    {"index": tc_idx, "function": {"arguments": tail}}
+                                                ]
+                                            },
+                                            "finish_reason": None,
+                                        }
+                                    ],
+                                }
+                            else:
+                                frame = {
+                                    "id": "maskdesk-flush",
+                                    "object": "chat.completion.chunk",
+                                    "choices": [{"index": idx, "delta": {field: tail}, "finish_reason": None}],
+                                }
                             flushed_frames.append(f"data: {json.dumps(frame, ensure_ascii=False)}\n\n".encode("utf-8"))
                         elif protocol == "openai_responses":
                             frame = {"type": "response.output_text.delta", "delta": tail}
                             flushed_frames.append(f"data: {json.dumps(frame, ensure_ascii=False)}\n\n".encode("utf-8"))
                         elif protocol == "anthropic":
-                            delta_type = "thinking_delta" if field == "thinking" else "text_delta"
-                            key_name = "thinking" if field == "thinking" else "text"
+                            idx, field = key[0], key[1]
+                            if field == "input_json":
+                                delta_obj = {"type": "input_json_delta", "partial_json": tail}
+                            elif field == "thinking":
+                                delta_obj = {"type": "thinking_delta", "thinking": tail}
+                            else:
+                                delta_obj = {"type": "text_delta", "text": tail}
                             frame = {
                                 "type": "content_block_delta",
                                 "index": idx,
-                                "delta": {"type": delta_type, key_name: tail},
+                                "delta": delta_obj,
                             }
                             flushed_frames.append(
                                 f"event: content_block_delta\ndata: {json.dumps(frame, ensure_ascii=False)}\n\n".encode("utf-8")
                             )
                     return flushed_frames
 
+                pending_event_line: Optional[str] = None
                 try:
-                    async with httpx.AsyncClient(timeout=httpx.Timeout(180.0, connect=20.0)) as client:
-                        async with client.stream(
-                            "POST",
-                            target_url,
-                            headers=fwd_headers,
-                            json=outbound_body,
-                        ) as up_resp:
-                            if up_resp.status_code >= 400:
-                                err_bytes = await up_resp.aread()
-                                audit_log.record(
-                                    protocol=audit_proto,
-                                    upstream_id=upstream_id,
-                                    model=model_name,
-                                    project_id=pid,
-                                    project_name=pname,
-                                    status="error",
-                                    stream=True,
-                                    masked_count=masked_count,
-                                    latency_ms=int((time.perf_counter() - t0) * 1000),
-                                    detail=f"上游返回 HTTP {up_resp.status_code}",
-                                )
-                                yield err_bytes
-                                return
+                    async for line in up_resp.aiter_lines():
+                        if not line:
+                            if pending_event_line is not None:
+                                yield (pending_event_line + "\n").encode("utf-8")
+                                pending_event_line = None
+                            yield b"\n"
+                            continue
+                        if line.startswith("event:"):
+                            pending_event_line = line
+                            continue
+                        if not line.startswith("data:"):
+                            if pending_event_line is not None:
+                                yield (pending_event_line + "\n").encode("utf-8")
+                                pending_event_line = None
+                            yield (line + "\n").encode("utf-8")
+                            continue
 
-                            async for line in up_resp.aiter_lines():
-                                if not line:
-                                    yield b"\n"
-                                    continue
-                                if not line.startswith("data:"):
-                                    yield (line + "\n").encode("utf-8")
-                                    continue
-
-                                raw_data = line[5:].strip()
-                                if raw_data == "[DONE]":
-                                    for f in _flush_synthetic_events():
-                                        yield f
-                                    yield b"data: [DONE]\n\n"
-                                    continue
-
-                                try:
-                                    evt = json.loads(raw_data)
-                                except Exception:
-                                    yield (line + "\n").encode("utf-8")
-                                    continue
-
-                                if protocol == "openai" and isinstance(evt, dict):
-                                    for ch in evt.get("choices") or []:
-                                        if not isinstance(ch, dict):
-                                            continue
-                                        idx = ch.get("index", 0)
-                                        delta = ch.get("delta")
-                                        if isinstance(delta, dict):
-                                            for field in ("content", "reasoning_content"):
-                                                if isinstance(delta.get(field), str) and delta[field]:
-                                                    delta[field] = _get_restorer((idx, field)).feed(delta[field])
-                                        if ch.get("finish_reason") is not None:
-                                            # Flush any held tail right into this choice's delta before finish
-                                            for field in ("content", "reasoning_content"):
-                                                if (idx, field) in restorers:
-                                                    tail = restorers[(idx, field)].flush()
-                                                    if tail:
-                                                        if not isinstance(ch.get("delta"), dict):
-                                                            ch["delta"] = {}
-                                                        ch["delta"][field] = (ch["delta"].get(field) or "") + tail
-                                elif protocol == "openai_responses" and isinstance(evt, dict):
-                                    if evt.get("type") == "response.output_text.delta" and isinstance(evt.get("delta"), str):
-                                        evt["delta"] = _get_restorer((0, "text")).feed(evt["delta"])
-                                    elif evt.get("type") in ("response.output_text.done", "response.completed"):
-                                        for f in _flush_synthetic_events():
-                                            yield f
-                                elif protocol == "anthropic" and isinstance(evt, dict):
-                                    etype = evt.get("type")
-                                    if etype == "content_block_delta":
-                                        idx = evt.get("index", 0)
-                                        delta = evt.get("delta")
-                                        if isinstance(delta, dict):
-                                            if delta.get("type") == "text_delta" and isinstance(delta.get("text"), str):
-                                                delta["text"] = _get_restorer((idx, "text")).feed(delta["text"])
-                                            elif delta.get("type") == "thinking_delta" and isinstance(delta.get("thinking"), str):
-                                                delta["thinking"] = _get_restorer((idx, "thinking")).feed(delta["thinking"])
-                                    elif etype in ("content_block_stop", "message_stop"):
-                                        for f in _flush_synthetic_events():
-                                            yield f
-
-                                yield f"data: {json.dumps(evt, ensure_ascii=False)}\n".encode("utf-8")
-
+                        raw_data = line[5:].strip()
+                        if raw_data == "[DONE]":
                             for f in _flush_synthetic_events():
                                 yield f
+                            if pending_event_line is not None:
+                                yield (pending_event_line + "\n").encode("utf-8")
+                                pending_event_line = None
+                            yield b"data: [DONE]\n\n"
+                            continue
+
+                        try:
+                            evt = json.loads(raw_data)
+                        except Exception:
+                            if pending_event_line is not None:
+                                yield (pending_event_line + "\n").encode("utf-8")
+                                pending_event_line = None
+                            yield (line + "\n").encode("utf-8")
+                            continue
+
+                        pre_flush_frames: List[bytes] = []
+
+                        if protocol == "openai" and isinstance(evt, dict):
+                            for ch in evt.get("choices") or []:
+                                if not isinstance(ch, dict):
+                                    continue
+                                idx = ch.get("index", 0)
+                                delta = ch.get("delta")
+                                if isinstance(delta, dict):
+                                    for field in ("content", "reasoning_content"):
+                                        if isinstance(delta.get(field), str) and delta[field]:
+                                            delta[field] = _get_restorer((idx, field)).feed(delta[field])
+                                    for tc in delta.get("tool_calls") or []:
+                                        if not isinstance(tc, dict):
+                                            continue
+                                        tc_idx = tc.get("index", 0)
+                                        fn = tc.get("function")
+                                        if isinstance(fn, dict) and isinstance(fn.get("arguments"), str) and fn["arguments"]:
+                                            fn["arguments"] = _get_restorer(
+                                                (idx, "tool_call", tc_idx), json_escape=True
+                                            ).feed(fn["arguments"])
+                                if ch.get("finish_reason") is not None:
+                                    pre_flush_frames.extend(_flush_synthetic_events())
+                        elif protocol == "openai_responses" and isinstance(evt, dict):
+                            if evt.get("type") == "response.output_text.delta" and isinstance(evt.get("delta"), str):
+                                evt["delta"] = _get_restorer((0, "text")).feed(evt["delta"])
+                            elif evt.get("type") in ("response.output_text.done", "response.completed"):
+                                pre_flush_frames.extend(_flush_synthetic_events())
+                        elif protocol == "anthropic" and isinstance(evt, dict):
+                            etype = evt.get("type")
+                            if etype == "content_block_delta":
+                                idx = evt.get("index", 0)
+                                delta = evt.get("delta")
+                                if isinstance(delta, dict):
+                                    dtype = delta.get("type")
+                                    if dtype == "text_delta" and isinstance(delta.get("text"), str):
+                                        delta["text"] = _get_restorer((idx, "text")).feed(delta["text"])
+                                    elif dtype == "thinking_delta" and isinstance(delta.get("thinking"), str):
+                                        delta["thinking"] = _get_restorer((idx, "thinking")).feed(delta["thinking"])
+                                    elif dtype == "input_json_delta" and isinstance(delta.get("partial_json"), str):
+                                        delta["partial_json"] = _get_restorer(
+                                            (idx, "input_json"), json_escape=True
+                                        ).feed(delta["partial_json"])
+                            elif etype in ("content_block_stop", "message_stop"):
+                                pre_flush_frames.extend(_flush_synthetic_events())
+
+                        # Emit any flushed delta frames BEFORE the buffered event: header of the stop/finish frame!
+                        for f in pre_flush_frames:
+                            yield f
+                        if pending_event_line is not None:
+                            yield (pending_event_line + "\n").encode("utf-8")
+                            pending_event_line = None
+                        yield f"data: {json.dumps(evt, ensure_ascii=False)}\n".encode("utf-8")
+
+                    for f in _flush_synthetic_events():
+                        yield f
                 finally:
+                    await up_resp.aclose()
+                    await stream_client.aclose()
                     audit_log.update_restored(
                         audit_entry.id,
                         _total_restored(),
@@ -871,6 +1003,18 @@ class LocalPrivacyGatewayManager:
         with self._lock:
             was_running = self.is_running()
             old_port = self._running_port
+
+            # Probe new port BEFORE stopping an already-running gateway so port conflicts never kill live state!
+            if next_cfg.enabled and (not was_running or old_port != next_cfg.port):
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                    try:
+                        probe.bind(("127.0.0.1", next_cfg.port))
+                    except OSError as exc:
+                        self._last_error = (
+                            f"本机端口 127.0.0.1:{next_cfg.port} 已被占用，保持原配置不变（{exc}）"
+                        )
+                        raise RuntimeError(self._last_error) from exc
+
             self._config = next_cfg.model_copy(deep=True)
             self._save_config(self._config)
 

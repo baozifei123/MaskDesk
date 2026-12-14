@@ -144,12 +144,16 @@ def test_encrypted_project_name_and_safe_dpapi_non_wipe(tmp_path: Path):
     assert list(tmp_path.glob("vault.corrupt.*.db")) == []
 
 
-def test_visual_width_ocr_weighting_and_true_lazy_loading():
+def test_visual_width_ocr_weighting_and_true_lazy_loading(tmp_path: Path):
     # CJK chars are 2x visual width of ASCII digits
     assert ocr_doc._visual_width("客户：13812345678") == 3 * 2.0 + 11 * 1.0
 
-    # Lazy L2 init must NOT load ONNX session eagerly
-    model_dir = Path(__file__).resolve().parents[1] / "models" / "ner_onnx"
+    # Lazy L2 init must NOT load ONNX session eagerly (self-contained in tmp_path for clean CI runners)
+    model_dir = tmp_path / "ner_onnx"
+    model_dir.mkdir()
+    (model_dir / "model.onnx").write_bytes(b"placeholder-onnx")
+    (model_dir / "tokenizer.json").write_text("{}", encoding="utf-8")
+    (model_dir / "config.json").write_text('{"id2label": {"0": "O"}}', encoding="utf-8")
     det = OnnxNerDetector(model_dir, lazy=True)
     assert det.available is True
     assert det._session is None

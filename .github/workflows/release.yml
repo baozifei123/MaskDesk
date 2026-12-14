@@ -132,4 +132,3 @@ jobs:
             release_artifacts/*.exe
             release_artifacts/*.zip
             release_artifacts/SHA256SUMS.txt
-          generate_release_notes: true

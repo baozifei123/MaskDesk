@@ -86,6 +86,9 @@ class GatewayConfig(BaseModel):
     # Red-team Q3=A: explicit directory sandbox whitelist for MCP file read/write
     mcp_enabled: bool = True
     mcp_allowed_dirs: List[str] = Field(default_factory=list)
+    # Red-team v0.8.1 hardening: block plaintext restoration back to cloud LLM & hide real project names by default
+    mcp_allow_restore_text: bool = False
+    mcp_expose_project_names: bool = False
 
     def resolve_upstream_url(self, upstream_id: Optional[str] = None) -> Tuple[str, str]:
         target_id = (upstream_id or self.active_upstream_id or "deepseek").strip().lower()
