@@ -14,6 +14,7 @@ import type {
   FirewallScanResult,
   GatewayConfig,
   GatewayStatus,
+  GatewayUpstreamTestResult,
   ImageMaskStyle,
   ProxyAuditEntry,
   ToastPayload,
@@ -754,4 +755,10 @@ export const api = {
 
   gatewayAuditClear: () =>
     apiFetch<{ cleared: number }>("/api/gateway/audit/clear", { method: "POST" }),
+
+  gatewayTestUpstream: (payload: { upstream_id?: string | null; custom_url?: string | null }) =>
+    apiFetch<GatewayUpstreamTestResult>("/api/gateway/test-upstream", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
 };

@@ -207,10 +207,14 @@ _PERSON_ROLE_RE = re.compile(
 )
 
 _PHONE_RE = re.compile(r"(?<!\d)(1[3-9]\d{9})(?!\d)")
+_PHONE_FORMATTED_RE = re.compile(r"(?<!\d)(1[3-9]\d[\s\-]\d{4}[\s\-]\d{4})(?!\d)")
 _LANDLINE_RE = re.compile(r"(?<!\d)(0\d{2,3}-\d{7,8})(?!\d)")
 _ID_CARD_RE = re.compile(r"(?<![0-9A-Za-z])([1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx])(?![0-9A-Za-z])")
 _CREDIT_CODE_RE = re.compile(r"(?<![0-9A-Za-z])([0-9A-HJ-NPQRTUWXY]{2}\d{6}[0-9A-HJ-NPQRTUWXY]{10})(?![0-9A-Za-z])")
 _BANK_CARD_RE = re.compile(r"(?<!\d)((?:62|4\d|5[1-5]|3[47]|9\d)\d{14,17})(?!\d)")
+_BANK_CARD_FORMATTED_RE = re.compile(
+    r"(?<!\d)((?:62|4\d|5[1-5]|3[47]|9\d)\d{2}(?:[\s\-]\d{4}){3}(?:[\s\-]\d{1,3})?)(?!\d)"
+)
 _EMAIL_RE = re.compile(r"(?<![A-Za-z0-9._%+-])([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})(?![A-Za-z0-9._%+-])")
 _IP_RE = re.compile(r"(?<!\d)((?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d))(?!\d)")
 _CONTRACT_NO_RE = re.compile(
@@ -505,8 +509,17 @@ class L1RuleDetector:
             if is_valid_luhn(val):
                 _record(val, EntityCategory.BANK_CARD, DetectionSource.L1_REGEX, 0.96, m.start(1), m.end(1))
 
+        for m in _BANK_CARD_FORMATTED_RE.finditer(text):
+            raw_card = m.group(1)
+            digits = re.sub(r"[\s\-]", "", raw_card)
+            if is_valid_luhn(digits):
+                _record(raw_card, EntityCategory.BANK_CARD, DetectionSource.L1_REGEX, 0.96, m.start(1), m.end(1))
+
         for m in _PHONE_RE.finditer(text):
             _record(m.group(1), EntityCategory.PHONE, DetectionSource.L1_REGEX, 0.97, m.start(1), m.end(1))
+
+        for m in _PHONE_FORMATTED_RE.finditer(text):
+            _record(m.group(1), EntityCategory.PHONE, DetectionSource.L1_REGEX, 0.96, m.start(1), m.end(1))
 
         for m in _LANDLINE_RE.finditer(text):
             _record(m.group(1), EntityCategory.PHONE, DetectionSource.L1_REGEX, 0.92, m.start(1), m.end(1))

@@ -635,6 +635,8 @@ pub fn run() {
             // System Tray icon + menu for high-frequency clipboard privacy firewall
             let open_item =
                 MenuItem::with_id(app, "open", "打开 MaskDesk 主窗口", true, None::<&str>)?;
+            let gateway_item =
+                MenuItem::with_id(app, "open_gateway", "隐私代理 & MCP 控制台", true, None::<&str>)?;
             let mask_item = MenuItem::with_id(
                 app,
                 "quick_mask",
@@ -649,9 +651,26 @@ pub fn run() {
                 true,
                 None::<&str>,
             )?;
+            let silent_toggle_item = MenuItem::with_id(
+                app,
+                "toggle_silent",
+                "切换极速静默档 / 悬浮窗确认",
+                true,
+                None::<&str>,
+            )?;
             let quit_item =
                 MenuItem::with_id(app, "quit", "彻底退出 MaskDesk", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&open_item, &mask_item, &restore_item, &quit_item])?;
+            let menu = Menu::with_items(
+                app,
+                &[
+                    &open_item,
+                    &gateway_item,
+                    &mask_item,
+                    &restore_item,
+                    &silent_toggle_item,
+                    &quit_item,
+                ],
+            )?;
 
             if let Some(icon) = app.default_window_icon().cloned() {
                 let _ = TrayIconBuilder::with_id("main-tray")
@@ -660,9 +679,44 @@ pub fn run() {
                     .menu(&menu)
                     .on_menu_event(|app_handle, event| match event.id.as_ref() {
                         "open" => show_main_window(app_handle),
+                        "open_gateway" => {
+                            show_main_window(app_handle);
+                            let _ = app_handle.emit_to("main", "maskdesk://open-tab", "gateway");
+                        }
                         "quick_mask" => trigger_quick_mask(app_handle),
                         "quick_restore" => {
                             let _ = app_handle.emit_to("main", "maskdesk://silent-restore", ());
+                        }
+                        "toggle_silent" => {
+                            if let Some(holder) = app_handle.try_state::<FirewallStateHolder>() {
+                                let updated = if let Ok(mut guard) = holder.0.lock() {
+                                    guard.silent_mode = !guard.silent_mode;
+                                    Some(guard.clone())
+                                } else {
+                                    None
+                                };
+                                if let Some(next) = updated {
+                                    let _ = app_handle.emit("maskdesk://firewall-state-changed", next.clone());
+                                    if let (Some(ts), Some(tg)) = (
+                                        app_handle.try_state::<LatestToastHolder>(),
+                                        app_handle.try_state::<ToastGen>(),
+                                    ) {
+                                        let msg = if next.silent_mode {
+                                            "已切换为「极速静默档」：Ctrl+Shift+M 直接脱敏回写"
+                                        } else {
+                                            "已切换为「悬浮窗确认」：Ctrl+Shift+M 弹出轻量浮窗"
+                                        };
+                                        show_native_toast(
+                                            app_handle.clone(),
+                                            ts,
+                                            tg,
+                                            next.active_project_name,
+                                            msg.to_string(),
+                                            Some("info".to_string()),
+                                        );
+                                    }
+                                }
+                            }
                         }
                         "quit" => {
                             if let Some(q) = app_handle.try_state::<QuittingFlag>() {

@@ -4,7 +4,9 @@ import {
   ArrowRightLeft,
   Check,
   ClipboardCopy,
+  ClipboardPaste,
   FileUp,
+  Flame,
   FolderInput,
   FolderOpen,
   Loader2,
@@ -17,8 +19,14 @@ import {
   pickFolder,
   pickOpenFiles,
   pickSaveFile,
+  readSystemClipboard,
+  writeSystemClipboard,
 } from "../api/client";
-import type { BatchRestoreResult, RestoreResult } from "../types/maskdesk";
+import {
+  EPHEMERAL_PROJECT_ID,
+  type BatchRestoreResult,
+  type RestoreResult,
+} from "../types/maskdesk";
 
 interface RestoreStudioProps {
   projectId: string;
@@ -32,6 +40,7 @@ function fileNameOnly(p: string): string {
 
 export const RestoreStudio: React.FC<RestoreStudioProps> = ({ projectId }) => {
   const [mode, setMode] = useState<"text" | "file">("text");
+  const [useEphemeralVault, setUseEphemeralVault] = useState(false);
   const [inputText, setInputText] = useState("");
   const [reverseAmounts, setReverseAmounts] = useState(false);
   const [reverseDates, setReverseDates] = useState(false);
@@ -51,21 +60,49 @@ export const RestoreStudio: React.FC<RestoreStudioProps> = ({ projectId }) => {
     queuedFiles.length > 1 ||
     (queuedFiles.length === 1 && !/\.(docx|xlsx|pptx|md|txt)$/i.test(queuedFiles[0].trim()));
 
-  const handleRestoreText = async () => {
+  const handleRestoreText = async (overrideText?: string) => {
     setError(null);
     setLoading(true);
     try {
-      if (!inputText.trim()) throw new Error("请先粘贴外部 AI 返回的脱敏文本");
-      const res = await api.restoreText(projectId, {
-        text: inputText,
-        reverse_amounts: reverseAmounts,
-        reverse_dates: reverseDates,
-      });
-      setResult(res);
+      const textToRestore = overrideText !== undefined ? overrideText : inputText;
+      if (!textToRestore.trim()) throw new Error("请先粘贴外部 AI 返回的脱敏文本");
+      if (useEphemeralVault) {
+        const fwRes = await api.firewallRestore({
+          project_id: EPHEMERAL_PROJECT_ID,
+          text: textToRestore,
+        });
+        setResult({
+          restored_text: fwRes.restored_text,
+          replaced_count: fwRes.replaced_count,
+          unmatched_tokens: fwRes.unmatched_tokens,
+        });
+      } else {
+        const res = await api.restoreText(projectId, {
+          text: textToRestore,
+          reverse_amounts: reverseAmounts,
+          reverse_dates: reverseDates,
+        });
+        setResult(res);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handlePasteAndRestore = async () => {
+    setError(null);
+    try {
+      const clip = await readSystemClipboard();
+      if (!clip.trim()) {
+        setError("当前剪贴板为空，请先复制 AI 回复内容");
+        return;
+      }
+      setInputText(clip);
+      await handleRestoreText(clip);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -138,7 +175,7 @@ export const RestoreStudio: React.FC<RestoreStudioProps> = ({ projectId }) => {
 
   const handleCopy = async () => {
     if (!result?.restored_text) return;
-    await navigator.clipboard.writeText(result.restored_text);
+    await writeSystemClipboard(result.restored_text);
     setCopied(true);
     setTimeout(() => setCopied(false), 1800);
   };
@@ -178,22 +215,47 @@ export const RestoreStudio: React.FC<RestoreStudioProps> = ({ projectId }) => {
         </div>
 
         <div className="flex flex-wrap items-center gap-4 text-xs text-stone-700">
+          {mode === "text" && (
+            <button
+              type="button"
+              onClick={() => {
+                setUseEphemeralVault((v) => !v);
+                setResult(null);
+              }}
+              className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors ${
+                useEphemeralVault
+                  ? "border-indigo-300 bg-indigo-50 text-indigo-900"
+                  : "border-stone-200 bg-white text-stone-600 hover:bg-stone-50"
+              }`}
+            >
+              <Flame className="h-3.5 w-3.5 text-indigo-600" />
+              {useEphemeralVault ? "当前使用：临时会话映射" : "切到临时会话还原"}
+            </button>
+          )}
           <label
-            className="flex cursor-pointer items-center gap-1.5"
-            title="Excel 文件会自动按该项目记录的缩放列反算；AI 文本回复若含 AI 新建议的数字，反算后请核对"
+            className={`flex items-center gap-1.5 ${mode === "text" && useEphemeralVault ? "cursor-not-allowed opacity-45" : "cursor-pointer"}`}
+            title={
+              mode === "text" && useEphemeralVault
+                ? "临时会话模式仅还原代号，不自动反算金额"
+                : "Excel 文件会自动按该项目记录的缩放列反算；AI 文本回复若含 AI 新建议的数字，反算后请核对"
+            }
           >
             <input
               type="checkbox"
-              checked={reverseAmounts}
+              disabled={mode === "text" && useEphemeralVault}
+              checked={mode === "text" && useEphemeralVault ? false : reverseAmounts}
               onChange={(e) => setReverseAmounts(e.target.checked)}
               className="accent-teal-700"
             />
             反算等比例缩放金额（Excel 自动匹配已缩放列）
           </label>
-          <label className="flex cursor-pointer items-center gap-1.5">
+          <label
+            className={`flex items-center gap-1.5 ${mode === "text" && useEphemeralVault ? "cursor-not-allowed opacity-45" : "cursor-pointer"}`}
+          >
             <input
               type="checkbox"
-              checked={reverseDates}
+              disabled={mode === "text" && useEphemeralVault}
+              checked={mode === "text" && useEphemeralVault ? false : reverseDates}
               onChange={(e) => setReverseDates(e.target.checked)}
               className="accent-teal-700"
             />
@@ -216,19 +278,30 @@ export const RestoreStudio: React.FC<RestoreStudioProps> = ({ projectId }) => {
               <span className="font-medium text-stone-700">
                 粘贴含代号（如 [公司_01]、[人物_01]）的 AI 回复
               </span>
-              <button
-                type="button"
-                disabled={loading}
-                onClick={handleRestoreText}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-teal-700 px-3.5 py-1 font-semibold text-white hover:bg-teal-800 disabled:opacity-60"
-              >
-                {loading ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <RotateCcw className="h-3.5 w-3.5" />
-                )}
-                一键还原
-              </button>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={loading}
+                  onClick={() => void handlePasteAndRestore()}
+                  className="inline-flex items-center gap-1 rounded-lg border border-teal-200 bg-teal-50 px-2.5 py-1 font-medium text-teal-900 hover:bg-teal-100 disabled:opacity-60"
+                >
+                  <ClipboardPaste className="h-3.5 w-3.5" />
+                  粘贴并还原
+                </button>
+                <button
+                  type="button"
+                  disabled={loading}
+                  onClick={() => void handleRestoreText()}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-teal-700 px-3.5 py-1 font-semibold text-white hover:bg-teal-800 disabled:opacity-60"
+                >
+                  {loading ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <RotateCcw className="h-3.5 w-3.5" />
+                  )}
+                  一键还原
+                </button>
+              </div>
             </div>
             <textarea
               value={inputText}

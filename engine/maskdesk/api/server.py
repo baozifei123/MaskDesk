@@ -246,6 +246,11 @@ class GlobalWhitelistRequest(BaseModel):
     text: str
 
 
+class GatewayTestUpstreamRequest(BaseModel):
+    upstream_id: Optional[str] = None
+    custom_url: Optional[str] = None
+
+
 def create_app(
     db_path: Path,
     model_dir: Optional[Path] = None,
@@ -1115,6 +1120,10 @@ def create_app(
     @app.post("/api/gateway/audit/clear", dependencies=[Depends(_verify_token)])
     def gateway_audit_clear_ep() -> dict:
         return {"cleared": gateway_mgr.audit_log.clear()}
+
+    @app.post("/api/gateway/test-upstream", dependencies=[Depends(_verify_token)])
+    def gateway_test_upstream_ep(req: GatewayTestUpstreamRequest) -> dict:
+        return gateway_mgr.test_upstream(upstream_id=req.upstream_id, custom_url=req.custom_url)
 
     # Background idle-memory watchdog for tray-resident mode:
     # releases heavy OCR & PDF image caches after 180s of idle time while keeping clipboard firewall instant.

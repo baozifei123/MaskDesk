@@ -307,6 +307,7 @@ export const App: React.FC = () => {
     let unlistenSilentMask: (() => void) | null = null;
     let unlistenRestore: (() => void) | null = null;
     let unlistenFwSync: (() => void) | null = null;
+    let unlistenOpenTab: (() => void) | null = null;
     let unlistenDrop: (() => void) | null = null;
 
     (async () => {
@@ -320,6 +321,19 @@ export const App: React.FC = () => {
       const { listen } = await import("@tauri-apps/api/event");
       unlistenMask = await listen("maskdesk://quick-mask", () => {
         setQuickMaskOpen(true);
+      });
+
+      unlistenOpenTab = await listen<string>("maskdesk://open-tab", (ev) => {
+        const nextTab = ev.payload;
+        if (
+          nextTab === "mask" ||
+          nextTab === "restore" ||
+          nextTab === "vault" ||
+          nextTab === "gateway" ||
+          nextTab === "settings"
+        ) {
+          setTab(nextTab);
+        }
       });
 
       unlistenFwSync = await listen<FirewallRuntimeState>(
@@ -443,6 +457,7 @@ export const App: React.FC = () => {
       unlistenSilentMask?.();
       unlistenRestore?.();
       unlistenFwSync?.();
+      unlistenOpenTab?.();
       unlistenDrop?.();
     };
   }, [
@@ -726,6 +741,7 @@ export const App: React.FC = () => {
           {tab === "gateway" && (
             <PrivacyGatewayPanel
               projects={projects}
+              hudProjectId={resolvedHudProjectId}
               onGatewayRunningChange={setGatewayRunning}
             />
           )}

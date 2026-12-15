@@ -7,15 +7,18 @@ import {
   Copy,
   FolderLock,
   FolderPlus,
+  Link2,
   Loader2,
   Lock,
   Power,
   Radio,
   RefreshCw,
+  Search,
   ShieldAlert,
   ShieldCheck,
   Terminal,
   Trash2,
+  Wifi,
 } from "lucide-react";
 import { api, isTauriRuntime, pickFolder, writeSystemClipboard } from "../api/client";
 import {
@@ -24,17 +27,20 @@ import {
   type FirewallMode,
   type GatewayConfig,
   type GatewayStatus,
+  type GatewayUpstreamTestResult,
   type ProjectSummary,
   type ProxyAuditEntry,
 } from "../types/maskdesk";
 
 interface PrivacyGatewayPanelProps {
   projects: ProjectSummary[];
+  hudProjectId?: string;
   onGatewayRunningChange?: (running: boolean) => void;
 }
 
 export const PrivacyGatewayPanel: React.FC<PrivacyGatewayPanelProps> = ({
   projects,
+  hudProjectId,
   onGatewayRunningChange,
 }) => {
   const [status, setStatus] = useState<GatewayStatus | null>(null);
@@ -48,6 +54,10 @@ export const PrivacyGatewayPanel: React.FC<PrivacyGatewayPanelProps> = ({
   const [manualDirInput, setManualDirInput] = useState("");
   const [customUrlDraft, setCustomUrlDraft] = useState("");
   const [portDraft, setPortDraft] = useState("18765");
+  const [testingUpstream, setTestingUpstream] = useState(false);
+  const [upstreamProbe, setUpstreamProbe] = useState<GatewayUpstreamTestResult | null>(null);
+  const [auditFilter, setAuditFilter] = useState<"all" | "blocked" | "proxied" | "error">("all");
+  const [auditQuery, setAuditQuery] = useState("");
 
   const loadAll = useCallback(async () => {
     try {
@@ -160,6 +170,24 @@ export const PrivacyGatewayPanel: React.FC<PrivacyGatewayPanelProps> = ({
     await saveConfig({ custom_upstream_urls: nextMap }, "上游 Base URL 已更新");
   };
 
+  const handleTestUpstream = async () => {
+    if (!status || testingUpstream) return;
+    setTestingUpstream(true);
+    setUpstreamProbe(null);
+    setError(null);
+    try {
+      const res = await api.gatewayTestUpstream({
+        upstream_id: status.config.active_upstream_id,
+        custom_url: customUrlDraft.trim() || null,
+      });
+      setUpstreamProbe(res);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setTestingUpstream(false);
+    }
+  };
+
   const handleSavePort = async () => {
     const p = Number.parseInt(portDraft, 10);
     if (Number.isNaN(p) || p < 1024 || p > 65535) {
@@ -236,6 +264,26 @@ export const PrivacyGatewayPanel: React.FC<PrivacyGatewayPanelProps> = ({
     () => audit.reduce((acc, e) => acc + (e.restored_count || 0), 0),
     [audit]
   );
+
+  const filteredAudit = useMemo(() => {
+    const q = auditQuery.trim().toLowerCase();
+    return audit.filter((entry) => {
+      const blocked =
+        entry.status === "blocked_multimodal" || entry.status === "blocked_sandbox";
+      if (auditFilter === "blocked" && !blocked) return false;
+      if (auditFilter === "proxied" && entry.status !== "proxied") return false;
+      if (auditFilter === "error" && entry.status !== "error") return false;
+      if (!q) return true;
+      return (
+        entry.project_name.toLowerCase().includes(q) ||
+        entry.model.toLowerCase().includes(q) ||
+        entry.detail.toLowerCase().includes(q) ||
+        entry.masked_entities.some(
+          (m) => m.text.toLowerCase().includes(q) || m.token.toLowerCase().includes(q)
+        )
+      );
+    });
+  }, [audit, auditFilter, auditQuery]);
 
   if (loading || !status) {
     return (
@@ -316,7 +364,25 @@ export const PrivacyGatewayPanel: React.FC<PrivacyGatewayPanelProps> = ({
         {/* Core Policy Controls */}
         <div className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-3">
           <div className="rounded-lg border border-stone-200 bg-stone-50/70 p-3 text-xs">
-            <div className="font-semibold text-stone-800">默认绑定项目</div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-semibold text-stone-800">默认绑定项目</span>
+              {hudProjectId && hudProjectId !== cfg.default_project_id && (
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() =>
+                    void saveConfig(
+                      { default_project_id: hudProjectId },
+                      "已同步为剪贴板当前激活项目"
+                    )
+                  }
+                  className="inline-flex items-center gap-1 rounded bg-teal-50 px-1.5 py-0.5 text-[10px] font-medium text-teal-800 ring-1 ring-teal-200 hover:bg-teal-100"
+                >
+                  <Link2 className="h-3 w-3" />
+                  同步剪贴板项目
+                </button>
+              )}
+            </div>
             <select
               value={cfg.default_project_id}
               disabled={saving}
@@ -467,14 +533,27 @@ export const PrivacyGatewayPanel: React.FC<PrivacyGatewayPanelProps> = ({
           })}
         </div>
 
-        <div className="mt-3 flex gap-2">
+        <div className="mt-3 flex flex-wrap gap-2">
           <input
             type="text"
             value={customUrlDraft}
             onChange={(e) => setCustomUrlDraft(e.target.value)}
             placeholder="自定义当前上游的 Base URL（如 https://api.deepseek.com 或公司内网中转地址）"
-            className="flex-1 rounded-lg border border-stone-300 px-3 py-1.5 font-mono text-xs outline-none focus:border-teal-600"
+            className="min-w-[260px] flex-1 rounded-lg border border-stone-300 px-3 py-1.5 font-mono text-xs outline-none focus:border-teal-600"
           />
+          <button
+            type="button"
+            disabled={testingUpstream}
+            onClick={() => void handleTestUpstream()}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-teal-200 bg-teal-50 px-3 py-1.5 text-xs font-medium text-teal-900 hover:bg-teal-100 disabled:opacity-60"
+          >
+            {testingUpstream ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Wifi className="h-3.5 w-3.5" />
+            )}
+            测试连通性
+          </button>
           <button
             type="button"
             disabled={saving}
@@ -484,6 +563,21 @@ export const PrivacyGatewayPanel: React.FC<PrivacyGatewayPanelProps> = ({
             保存上游地址
           </button>
         </div>
+
+        {upstreamProbe && (
+          <div
+            className={`mt-2 flex items-center justify-between rounded-lg border px-3 py-1.5 text-[11px] ${
+              upstreamProbe.ok
+                ? "border-emerald-200 bg-emerald-50 text-emerald-900"
+                : "border-rose-200 bg-rose-50 text-rose-800"
+            }`}
+          >
+            <span>
+              {upstreamProbe.ok ? "✓" : "✕"} {upstreamProbe.detail}（HTTP {upstreamProbe.status_code || "无响应"} · {upstreamProbe.latency_ms} ms）
+            </span>
+            <span className="font-mono text-[10px] opacity-75">{upstreamProbe.url}</span>
+          </div>
+        )}
 
         {/* Client Quick Copy Cards */}
         <div className="mt-4 grid grid-cols-1 gap-2.5 lg:grid-cols-3">
@@ -731,13 +825,51 @@ export const PrivacyGatewayPanel: React.FC<PrivacyGatewayPanelProps> = ({
           </div>
         </div>
 
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+          <div className="inline-flex rounded-lg border border-stone-200 bg-stone-50 p-0.5 text-[11px]">
+            {(
+              [
+                ["all", "全部"],
+                ["blocked", "已拦截"],
+                ["proxied", "已代理"],
+                ["error", "异常"],
+              ] as const
+            ).map(([k, lbl]) => (
+              <button
+                key={k}
+                type="button"
+                onClick={() => setAuditFilter(k)}
+                className={`rounded-md px-2.5 py-0.5 font-medium transition-colors ${
+                  auditFilter === k
+                    ? "bg-white text-teal-900 shadow-xs"
+                    : "text-stone-500 hover:text-stone-800"
+                }`}
+              >
+                {lbl}
+              </button>
+            ))}
+          </div>
+          <div className="relative">
+            <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-stone-400" />
+            <input
+              type="text"
+              value={auditQuery}
+              onChange={(e) => setAuditQuery(e.target.value)}
+              placeholder="筛选模型 / 项目 / 实体词…"
+              className="w-56 rounded-lg border border-stone-200 bg-white py-1 pr-2.5 pl-7 text-xs outline-none focus:border-teal-600"
+            />
+          </div>
+        </div>
+
         <div className="mt-3 space-y-2">
-          {audit.length === 0 ? (
+          {filteredAudit.length === 0 ? (
             <div className="rounded-lg border border-dashed border-stone-200 bg-stone-50 py-8 text-center text-xs text-stone-400">
-              暂无拦截记录。开启网关并在 Cherry Studio / Cursor / Claude Code 发起一次请求，这里会实时展示敏感实体拦截与还原记录。
+              {audit.length === 0
+                ? "暂无拦截记录。开启网关并在 Cherry Studio / Cursor / Claude Code 发起一次请求，这里会实时展示敏感实体拦截与还原记录。"
+                : "当前筛选条件下暂无匹配的拦截流水。"}
             </div>
           ) : (
-            audit.map((entry) => {
+            filteredAudit.map((entry) => {
               const blocked =
                 entry.status === "blocked_multimodal" || entry.status === "blocked_sandbox";
               const isErr = entry.status === "error";

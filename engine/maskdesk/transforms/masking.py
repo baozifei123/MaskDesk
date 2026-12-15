@@ -6,7 +6,10 @@ from typing import Dict, List, Optional, Sequence, Tuple
 from maskdesk.models import EntityMapping, MaskMode, NumericSecret, RestoreResult
 from maskdesk.transforms.numeric import unscale_text_amounts, unshift_text_dates
 
-_TOKEN_LIKE_RE = re.compile(r"\[[一-鿿A-Za-z0-9]+_\d{2,}(?:_简称\d*)?\]")
+_TOKEN_LIKE_RE = re.compile(r"[\[【]\s*[一-鿿A-Za-z0-9]{1,12}[_\-\s]+\d{2,4}(?:[_\-\s]+简称\d*)?\s*[\]】]")
+_LENIENT_RESTORE_RE = re.compile(
+    r"[\[【]\s*([一-鿿A-Za-z0-9]{1,12})[_\-\s]+(\d{2,4})(?:[_\-\s]+(简称\d*))?\s*[\]】]"
+)
 
 
 def build_replacement_pairs(
@@ -63,9 +66,29 @@ def restore_text(
     reverse_amounts: bool = False,
     reverse_dates: bool = False,
 ) -> RestoreResult:
-    """Restore semantic tokens (and optionally scaled amounts / shifted dates) in text."""
+    """Restore semantic tokens (including minor LLM bracket/spacing drifts) in text."""
     pairs = build_restore_pairs(mappings)
     restored, count = apply_replacements_to_text(text, pairs)
+
+    # Second lenient pass for LLM-drifted token formatting (e.g. 【公司_01】, [公司 01], [公司-01])
+    if pairs and ("[" in restored or "【" in restored):
+        norm_lookup: Dict[str, str] = {}
+        for token, orig in pairs:
+            m = _LENIENT_RESTORE_RE.fullmatch(token)
+            if m:
+                key = f"{m.group(1)}_{m.group(2)}" + (f"_{m.group(3)}" if m.group(3) else "")
+                if key not in norm_lookup:
+                    norm_lookup[key] = orig
+        if norm_lookup:
+            def _lenient_sub(match: re.Match[str]) -> str:
+                nonlocal count
+                key = f"{match.group(1)}_{match.group(2)}" + (f"_{match.group(3)}" if match.group(3) else "")
+                if key in norm_lookup:
+                    count += 1
+                    return norm_lookup[key]
+                return match.group(0)
+
+            restored = _LENIENT_RESTORE_RE.sub(_lenient_sub, restored)
 
     if numeric_secret:
         if reverse_amounts:

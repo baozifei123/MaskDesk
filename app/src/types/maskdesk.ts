@@ -161,6 +161,15 @@ export interface ProxyAuditEntry {
   detail: string;
 }
 
+export interface GatewayUpstreamTestResult {
+  ok: boolean;
+  upstream_id: string;
+  url: string;
+  status_code: number;
+  latency_ms: number;
+  detail: string;
+}
+
 export interface RiskWarning {
   severity: "high" | "medium" | "info";
   code: string;

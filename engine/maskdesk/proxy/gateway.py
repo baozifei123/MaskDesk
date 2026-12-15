@@ -29,6 +29,7 @@ from maskdesk.storage.workspace import WorkspaceStore
 from maskdesk.transforms.masking import apply_replacements_to_text, build_replacement_pairs
 
 _ALLOWED_HOSTS = {"127.0.0.1", "localhost", "[::1]", "testserver"}
+_ALLOWED_GET_TAIL_RE = re.compile(r"^models(?:/[A-Za-z0-9._:\-@]+)?$")
 _ALLOWED_ORIGIN_RE = re.compile(
     r"^(?:https?://(?:127\.0\.0\.1|localhost)(?::\d+)?|tauri://localhost)$", re.IGNORECASE
 )
@@ -203,6 +204,11 @@ def _collect_request_texts(body: Dict[str, Any], protocol: str) -> List[str]:
                     _visit_content(item.get("content"))
                     if isinstance(item.get("output"), str):
                         texts.append(item["output"])
+                    if item.get("type") == "function_call" and isinstance(item.get("arguments"), str):
+                        try:
+                            _collect_strings_from_json(json.loads(item["arguments"]), texts)
+                        except Exception:
+                            texts.append(item["arguments"])
 
     return texts
 
@@ -290,6 +296,15 @@ def _mask_request_payload(
                     if isinstance(item.get("output"), str):
                         item["output"], cnt = apply_replacements_to_text(item["output"], pairs)
                         total += cnt
+                    if item.get("type") == "function_call" and isinstance(item.get("arguments"), str):
+                        try:
+                            parsed = json.loads(item["arguments"])
+                            masked_obj, cnt = _apply_pairs_to_json(parsed, pairs)
+                            total += cnt
+                            item["arguments"] = json.dumps(masked_obj, ensure_ascii=False)
+                        except Exception:
+                            item["arguments"], cnt = apply_replacements_to_text(item["arguments"], pairs)
+                            total += cnt
                     new_inp.append(item)
                 else:
                     new_inp.append(item)
@@ -336,6 +351,15 @@ def _restore_json_response(
             for block in item.get("content") or []:
                 if isinstance(block, dict) and isinstance(block.get("text"), str):
                     block["text"], cnt = restore_text_lenient(block["text"], mappings)
+                    total += cnt
+            if item.get("type") == "function_call" and isinstance(item.get("arguments"), str):
+                try:
+                    parsed = json.loads(item["arguments"])
+                    restored_obj, cnt = _restore_json_strings(parsed, mappings)
+                    total += cnt
+                    item["arguments"] = json.dumps(restored_obj, ensure_ascii=False)
+                except Exception:
+                    item["arguments"], cnt = restore_text_lenient(item["arguments"], mappings)
                     total += cnt
     elif protocol == "anthropic":
         for block in data.get("content") or []:
@@ -507,10 +531,33 @@ def create_gateway_app(
             if val:
                 fwd_headers[h] = val
 
-        target_url = _build_upstream_url(upstream_base, v1_tail, request.url.query)
+        # Reject path traversal or control chars in v1_tail before building upstream URL
+        clean_tail = v1_tail.strip("/")
+        if ".." in clean_tail or "\\" in clean_tail or any(ord(c) < 32 for c in clean_tail):
+            return JSONResponse(
+                status_code=403,
+                content={"error": {"message": "MaskDesk 隐私网关拒绝含路径穿越或非法字符的请求路径"}},
+            )
 
-        # Transparently forward GET /v1/models etc.
+        target_url = _build_upstream_url(upstream_base, clean_tail, request.url.query)
+
+        # Restrict GET passthrough strictly to safe read-only model listing (/v1/models or /v1/models/<id>)
         if request.method == "GET":
+            if not _ALLOWED_GET_TAIL_RE.fullmatch(clean_tail):
+                deny_msg = f"MaskDesk 隐私防火墙拒绝未授权的 GET 端点 `/v1/{clean_tail}`（仅放行 `/v1/models` 只读查询）。"
+                audit_log.record(
+                    protocol="openai",
+                    upstream_id=upstream_id,
+                    project_id=pid,
+                    project_name=pname,
+                    status="blocked_sandbox",
+                    latency_ms=int((time.perf_counter() - t0) * 1000),
+                    detail=deny_msg,
+                )
+                return JSONResponse(
+                    status_code=403,
+                    content={"error": {"message": deny_msg, "type": "maskdesk_endpoint_blocked"}},
+                )
             fwd_headers.pop("content-type", None)
             async with httpx.AsyncClient(timeout=30.0) as client:
                 up = await client.get(target_url, headers=fwd_headers)
@@ -748,7 +795,11 @@ def create_gateway_app(
                                 }
                             flushed_frames.append(f"data: {json.dumps(frame, ensure_ascii=False)}\n\n".encode("utf-8"))
                         elif protocol == "openai_responses":
-                            frame = {"type": "response.output_text.delta", "delta": tail}
+                            field = key[1]
+                            if field == "fn_args":
+                                frame = {"type": "response.function_call_arguments.delta", "delta": tail}
+                            else:
+                                frame = {"type": "response.output_text.delta", "delta": tail}
                             flushed_frames.append(f"data: {json.dumps(frame, ensure_ascii=False)}\n\n".encode("utf-8"))
                         elif protocol == "anthropic":
                             idx, field = key[0], key[1]
@@ -830,10 +881,31 @@ def create_gateway_app(
                                 if ch.get("finish_reason") is not None:
                                     pre_flush_frames.extend(_flush_synthetic_events())
                         elif protocol == "openai_responses" and isinstance(evt, dict):
-                            if evt.get("type") == "response.output_text.delta" and isinstance(evt.get("delta"), str):
+                            rtype = evt.get("type")
+                            if rtype == "response.output_text.delta" and isinstance(evt.get("delta"), str):
                                 evt["delta"] = _get_restorer((0, "text")).feed(evt["delta"])
-                            elif evt.get("type") in ("response.output_text.done", "response.completed"):
+                            elif rtype == "response.function_call_arguments.delta" and isinstance(evt.get("delta"), str):
+                                item_key = evt.get("item_id") or evt.get("output_index", 0)
+                                evt["delta"] = _get_restorer((item_key, "fn_args"), json_escape=True).feed(evt["delta"])
+                            elif rtype == "response.output_text.done":
                                 pre_flush_frames.extend(_flush_synthetic_events())
+                                if isinstance(evt.get("text"), str):
+                                    evt["text"], _ = restore_text_lenient(evt["text"], all_entities_for_restore)
+                            elif rtype == "response.function_call_arguments.done":
+                                pre_flush_frames.extend(_flush_synthetic_events())
+                                if isinstance(evt.get("arguments"), str):
+                                    try:
+                                        parsed = json.loads(evt["arguments"])
+                                        restored_obj, _ = _restore_json_strings(parsed, all_entities_for_restore)
+                                        evt["arguments"] = json.dumps(restored_obj, ensure_ascii=False)
+                                    except Exception:
+                                        evt["arguments"], _ = restore_text_lenient(evt["arguments"], all_entities_for_restore)
+                            elif rtype == "response.completed":
+                                pre_flush_frames.extend(_flush_synthetic_events())
+                                if isinstance(evt.get("response"), dict):
+                                    evt["response"], _ = _restore_json_response(
+                                        evt["response"], "openai_responses", all_entities_for_restore
+                                    )
                         elif protocol == "anthropic" and isinstance(evt, dict):
                             etype = evt.get("type")
                             if etype == "content_block_delta":
@@ -1107,6 +1179,45 @@ class LocalPrivacyGatewayManager:
         if th is not None and th.is_alive():
             th.join(timeout=2.5)
         return self.get_status()
+
+    def test_upstream(
+        self, upstream_id: Optional[str] = None, custom_url: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Explicit user-triggered upstream connectivity probe (never invoked automatically)."""
+        cfg = self.get_config()
+        resolved_id, resolved_base = cfg.resolve_upstream_url(upstream_id)
+        if custom_url and custom_url.strip():
+            resolved_base = custom_url.strip().rstrip("/")
+        probe_url = _build_upstream_url(resolved_base, "models", "")
+        t0 = time.perf_counter()
+        try:
+            with httpx.Client(timeout=8.0, follow_redirects=False) as client:
+                resp = client.get(probe_url)
+            latency_ms = int((time.perf_counter() - t0) * 1000)
+            # 200 or 401/403 (needs API key) both prove the upstream endpoint is reachable!
+            reachable = resp.status_code in (200, 401, 403, 404, 405)
+            detail = (
+                "上游连通正常（客户端填好 API Key 即可使用）"
+                if reachable
+                else f"上游返回异常状态码 HTTP {resp.status_code}"
+            )
+            return {
+                "ok": reachable,
+                "upstream_id": resolved_id,
+                "url": probe_url,
+                "status_code": resp.status_code,
+                "latency_ms": latency_ms,
+                "detail": detail,
+            }
+        except Exception as exc:
+            return {
+                "ok": False,
+                "upstream_id": resolved_id,
+                "url": probe_url,
+                "status_code": 0,
+                "latency_ms": int((time.perf_counter() - t0) * 1000),
+                "detail": f"无法连接上游：{exc}",
+            }
 
     def get_status(self) -> Dict[str, Any]:
         with self._lock:

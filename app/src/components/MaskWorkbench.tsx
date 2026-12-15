@@ -35,6 +35,7 @@ import {
   pickFolder,
   pickOpenFiles,
   pickSaveFile,
+  writeSystemClipboard,
 } from "../api/client";
 import {
   CATEGORY_META,
@@ -1322,7 +1323,7 @@ export const MaskWorkbench: React.FC<MaskWorkbenchProps> = ({
 
   const copyMaskedText = async () => {
     if (!applyResult?.masked_text) return;
-    await navigator.clipboard.writeText(applyResult.masked_text);
+    await writeSystemClipboard(applyResult.masked_text);
     setCopied(true);
     setTimeout(() => setCopied(false), 1800);
   };

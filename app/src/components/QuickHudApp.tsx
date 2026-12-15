@@ -2,10 +2,12 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   Ban,
   Check,
+  Eye,
   Flame,
   FolderKanban,
   Loader2,
   MapPin,
+  Plus,
   Shield,
   ShieldCheck,
   Table2,
@@ -55,6 +57,9 @@ export const QuickHudApp: React.FC = () => {
   const [applying, setApplying] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [showPreview, setShowPreview] = useState<boolean>(false);
+  const [addingTerm, setAddingTerm] = useState<boolean>(false);
+  const [manualTermInput, setManualTermInput] = useState<string>("");
 
   const scanSeqRef = useRef<number>(0);
 
@@ -288,12 +293,95 @@ export const QuickHudApp: React.FC = () => {
     void hideHudAndRestoreFocus();
   }, []);
 
-  // Keyboard-first workflow: Esc cancel, Tab cycle project, Enter apply & return focus
+  const handleAddManualTerm = useCallback(
+    (e: React.FormEvent) => {
+      e.preventDefault();
+      const term = manualTermInput.trim();
+      if (!term) return;
+      if (findings.some((f) => f.canonical_text === term)) {
+        setFindings((prev) =>
+          prev.map((f) => (f.canonical_text === term ? { ...f, selected: true } : f))
+        );
+      } else {
+        const occurrences = clipText ? Math.max(1, clipText.split(term).length - 1) : 1;
+        setFindings((prev) => [
+          {
+            id: `manual-${Date.now()}`,
+            text: term,
+            canonical_text: term,
+            category: "CUSTOM",
+            source: "MANUAL",
+            confidence: 1.0,
+            selected: true,
+            occurrences,
+            sample_contexts: [],
+            aliases: [],
+            source_files: [],
+          },
+          ...prev,
+        ]);
+      }
+      setManualTermInput("");
+      setAddingTerm(false);
+      setNotice(`已手动补录「${term}」`);
+    },
+    [manualTermInput, findings, clipText]
+  );
+
+  // Local instant preview of what will be written to clipboard (true single-pass longest-first replacement)
+  const liveMaskedPreview = useMemo(() => {
+    if (!showPreview || !clipText) return "";
+    const selected = findings.filter((f) => f.selected);
+    if (selected.length === 0) return clipText;
+    const counters: Record<string, number> = {};
+    const lookup = new Map<string, string>();
+    for (const f of selected) {
+      const meta = CATEGORY_META[f.category] ?? CATEGORY_META.CUSTOM;
+      let tok = existingTokenMap[f.canonical_text];
+      if (!tok) {
+        const next = (counters[f.category] ?? 0) + 1;
+        counters[f.category] = next;
+        tok = `[${meta.tokenPrefix}_新${String(next).padStart(2, "0")}]`;
+      }
+      if (f.canonical_text && !lookup.has(f.canonical_text)) {
+        lookup.set(f.canonical_text, tok);
+      }
+      for (const a of f.aliases) {
+        if (a && a !== f.canonical_text && !lookup.has(a)) {
+          lookup.set(a, tok);
+        }
+      }
+    }
+    const keys = Array.from(lookup.keys()).sort((a, b) => b.length - a.length);
+    if (keys.length === 0) return clipText;
+    const escaped = keys.map((k) => k.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+    const re = new RegExp(escaped.join("|"), "g");
+    return clipText.replace(re, (m) => lookup.get(m) ?? m);
+  }, [showPreview, clipText, findings, existingTokenMap]);
+
+  // Keyboard-first workflow: Esc cancel, Tab cycle project, Ctrl+P preview, Enter apply & return focus
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const inInput =
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT");
+
       if (e.key === "Escape") {
         e.preventDefault();
-        handleCancel();
+        if (addingTerm) {
+          setAddingTerm(false);
+          setManualTermInput("");
+        } else {
+          handleCancel();
+        }
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "p") {
+        e.preventDefault();
+        setShowPreview((v) => !v);
+      } else if (inInput) {
+        return;
       } else if (e.key === "Tab" && slots.length > 1) {
         e.preventDefault();
         const idx = slots.findIndex((s) => s.id === projectId);
@@ -306,7 +394,7 @@ export const QuickHudApp: React.FC = () => {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [slots, projectId, loading, applying, error, handleCancel, handleSwitchProject, handleConfirm]);
+  }, [slots, projectId, loading, applying, error, addingTerm, handleCancel, handleSwitchProject, handleConfirm]);
 
   const selectedCount = findings.filter((f) => f.selected).length;
   const isEphemeral = currentSlot.id === EPHEMERAL_PROJECT_ID;
@@ -443,21 +531,80 @@ export const QuickHudApp: React.FC = () => {
             </div>
           ) : (
             <>
-              {/* Clipboard Snippet */}
-              <div className="max-h-20 shrink-0 overflow-y-auto rounded-lg border border-stone-200 bg-stone-50 px-2.5 py-2 font-mono text-[11px] leading-4 text-stone-600 select-text">
-                {clipText.slice(0, 320)}
-                {clipText.length > 320 ? "…" : ""}
+              {/* Clipboard Snippet / Live Masked Preview */}
+              <div className="shrink-0 overflow-hidden rounded-lg border border-stone-200 bg-stone-50">
+                <div className="flex items-center justify-between border-b border-stone-200/70 bg-stone-100/70 px-2.5 py-1 text-[10px]">
+                  <span className="font-medium text-stone-500">
+                    {showPreview ? "脱敏输出实时预览（Ctrl+P 切回原文）" : "剪贴板原文摘录（Ctrl+P 预览脱敏效果）"}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowPreview((v) => !v)}
+                    className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-medium transition-colors ${
+                      showPreview
+                        ? "bg-teal-800 text-white"
+                        : "text-teal-800 hover:bg-teal-100"
+                    }`}
+                  >
+                    <Eye className="h-3 w-3" />
+                    {showPreview ? "看原文" : "预览脱敏"}
+                  </button>
+                </div>
+                <div className="max-h-20 overflow-y-auto px-2.5 py-1.5 font-mono text-[11px] leading-4 text-stone-700 select-text">
+                  {(showPreview ? liveMaskedPreview : clipText).slice(0, 360)}
+                  {(showPreview ? liveMaskedPreview : clipText).length > 360 ? "…" : ""}
+                </div>
               </div>
 
-              {/* Findings Header */}
-              <div className="flex items-center justify-between text-xs">
+              {/* Findings Header + Quick Actions */}
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                 <span className="font-semibold text-stone-800">
                   命中 {findings.length} 项（将脱敏 {selectedCount} 项）
                 </span>
-                <span className="text-[11px] text-stone-400">
-                  点击切换 · 点 ⊘ 永久放行
-                </span>
+                <div className="flex items-center gap-2 text-[11px]">
+                  {findings.length >= 2 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const allSelected = selectedCount === findings.length;
+                        setFindings((prev) =>
+                          prev.map((x) => ({ ...x, selected: !allSelected }))
+                        );
+                      }}
+                      className="text-stone-500 hover:text-teal-800"
+                    >
+                      {selectedCount === findings.length ? "全不选" : "全选"}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setAddingTerm((v) => !v)}
+                    className="inline-flex items-center gap-0.5 rounded-md border border-teal-200 bg-teal-50 px-1.5 py-0.5 font-medium text-teal-800 hover:bg-teal-100"
+                  >
+                    <Plus className="h-3 w-3" />
+                    补词
+                  </button>
+                </div>
               </div>
+
+              {addingTerm && (
+                <form onSubmit={handleAddManualTerm} className="flex gap-1.5">
+                  <input
+                    type="text"
+                    autoFocus
+                    value={manualTermInput}
+                    onChange={(e) => setManualTermInput(e.target.value)}
+                    placeholder="输入漏检的敏感词，按 Enter 立即加入本次脱敏…"
+                    className="flex-1 rounded-lg border border-teal-300 bg-white px-2.5 py-1 text-xs outline-none focus:border-teal-600"
+                  />
+                  <button
+                    type="submit"
+                    className="rounded-lg bg-teal-800 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-teal-900"
+                  >
+                    加入
+                  </button>
+                </form>
+              )}
 
               {notice && (
                 <div className="rounded-lg bg-emerald-50 px-2.5 py-1 text-[11px] font-medium text-emerald-800">
@@ -531,6 +678,18 @@ export const QuickHudApp: React.FC = () => {
                 ? "用完即焚 · 不污染正式客户库"
                 : `映射将同步写入「${currentSlot.name}」`}
             </span>
+            {isEphemeral && (
+              <button
+                type="button"
+                onClick={async () => {
+                  const res = await api.ephemeralClear();
+                  setNotice(`已焚毁临时会话映射（清理 ${res.cleared} 项）`);
+                }}
+                className="ml-1 rounded border border-indigo-200 bg-indigo-50 px-1.5 py-0.5 text-[10px] font-medium text-indigo-800 hover:bg-indigo-100"
+              >
+                焚毁
+              </button>
+            )}
           </div>
           <div className="flex items-center gap-2">
             <button

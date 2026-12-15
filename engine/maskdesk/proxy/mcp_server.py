@@ -429,6 +429,11 @@ class MaskDeskMcpHandler:
                 )
                 if not safe_path.exists() or not safe_path.is_file():
                     raise FileNotFoundError(f"文件不存在：{safe_path}")
+                file_size = safe_path.stat().st_size
+                if file_size > 25 * 1024 * 1024:
+                    raise SandboxViolationError(
+                        f"文件体积过大（{file_size / 1024 / 1024:.1f} MB > 25 MB 上限），已拒绝通过 MCP 直接读取以防内存溢出。"
+                    )
                 raw_text = _extract_document_text(safe_path)
                 res = self.firewall.silent_mask(
                     project_id=pid,

@@ -1,10 +1,11 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   Download,
   FileSpreadsheet,
   GitMerge,
   KeyRound,
   Plus,
+  Search,
   Trash2,
   Upload,
 } from "lucide-react";
@@ -43,8 +44,20 @@ export const VaultGlossary: React.FC<VaultGlossaryProps> = ({
   // Add whitelist form
   const [newWhitelist, setNewWhitelist] = useState("");
 
-  // Merge entity selection
+  // Merge entity selection & search
   const [mergePrimary, setMergePrimary] = useState<string | null>(null);
+  const [entityQuery, setEntityQuery] = useState("");
+
+  const filteredEntities = useMemo(() => {
+    const q = entityQuery.trim().toLowerCase();
+    if (!q) return entities;
+    return entities.filter(
+      (e) =>
+        e.canonical_text.toLowerCase().includes(q) ||
+        e.token.toLowerCase().includes(q) ||
+        e.aliases.some((a) => a.toLowerCase().includes(q))
+    );
+  }, [entities, entityQuery]);
 
   // Export/Import glossary
   const [bundlePwd, setBundlePwd] = useState("");
@@ -188,24 +201,38 @@ export const VaultGlossary: React.FC<VaultGlossaryProps> = ({
 
       {/* Entity Mapping Table */}
       <section className="rounded-xl border border-stone-200 bg-white p-4">
-        <div className="mb-3 flex items-center justify-between">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
           <div>
             <h3 className="text-sm font-semibold text-stone-800">
-              项目实体映射总表（本地 AES-256-GCM 加密存储）
+              项目实体映射总表（共 {entities.length} 条 · 本地 AES-256-GCM 加密存储）
             </h3>
             <p className="text-xs text-stone-500">
               同一项目下所有 Word / Excel / 文本共享此映射表；点击“设为合并主实体”可将另一实体归并为简称。
             </p>
           </div>
-          {mergePrimary && (
-            <button
-              type="button"
-              onClick={() => setMergePrimary(null)}
-              className="rounded-md bg-amber-50 px-2.5 py-1 text-xs font-medium text-amber-800 ring-1 ring-amber-200"
-            >
-              取消合并模式
-            </button>
-          )}
+          <div className="flex items-center gap-2">
+            {entities.length > 0 && (
+              <div className="relative">
+                <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-stone-400" />
+                <input
+                  type="text"
+                  value={entityQuery}
+                  onChange={(e) => setEntityQuery(e.target.value)}
+                  placeholder="搜索原词 / 简称 / 代号…"
+                  className="w-52 rounded-lg border border-stone-300 bg-white py-1 pr-2.5 pl-7 text-xs outline-none focus:border-teal-600"
+                />
+              </div>
+            )}
+            {mergePrimary && (
+              <button
+                type="button"
+                onClick={() => setMergePrimary(null)}
+                className="rounded-md bg-amber-50 px-2.5 py-1 text-xs font-medium text-amber-800 ring-1 ring-amber-200"
+              >
+                取消合并模式
+              </button>
+            )}
+          </div>
         </div>
 
         {entities.length === 0 ? (
@@ -226,7 +253,7 @@ export const VaultGlossary: React.FC<VaultGlossaryProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-stone-100">
-                {entities.map((e) => {
+                {filteredEntities.map((e) => {
                   const meta = CATEGORY_META[e.category] ?? CATEGORY_META.CUSTOM;
                   const isPrimary = mergePrimary === e.id;
                   return (

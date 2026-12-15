@@ -23,8 +23,25 @@ def _valid_uscc(body17: str) -> str:
     return body17 + cs[0 if rem == 31 else rem]
 
 
+def _valid_luhn_card(prefix15: str) -> str:
+    digits = [int(c) for c in prefix15]
+    rev = digits[::-1]
+    total = 0
+    for idx, d in enumerate(rev):
+        if idx % 2 == 0:
+            d *= 2
+            if d > 9:
+                d -= 9
+        total += d
+    check = (10 - (total % 10)) % 10
+    return prefix15 + str(check)
+
+
 _TEST_ID = _valid_id_card("33010619900515123")
 _TEST_USCC = _valid_uscc("91330100MA27W1234")
+_TEST_CARD = _valid_luhn_card("622202020001234")
+_TEST_CARD_FMT = f"{_TEST_CARD[:4]} {_TEST_CARD[4:8]} {_TEST_CARD[8:12]} {_TEST_CARD[12:]}"
+_BAD_CARD_FMT = f"{_TEST_CARD[:4]} {_TEST_CARD[4:8]} {_TEST_CARD[8:12]} {_TEST_CARD[12:15]}{(int(_TEST_CARD[-1]) + 1) % 10}"
 
 
 @dataclass
@@ -65,6 +82,32 @@ EVAL_CASES: List[EvalCase] = [
     EvalCase("负样本：无效校验码数字串", "内部流水号330106199005151239与编码91330100MA27W12349均为测试编号。", [], ["330106199005151239", "91330100MA27W12349"]),
     EvalCase("负样本：本地回环IP与版本号", "服务监听127.0.0.1，当前系统版本0.0.0.0无需外发。", [], ["127.0.0.1", "0.0.0.0"]),
     EvalCase("负样本：泛指公司角色词", "母公司与全资子公司、控股子公司之间的关联交易应予合并抵销。", [], ["母公司", "全资子公司", "控股子公司"]),
+    # --- 5. v0.9 High-Frequency AI Prompt & Formatted PII Cases ---
+    EvalCase("AI提示词动词前缀剥离1", "请分析星河智算科技有限公司的毛利率变动原因。", ["星河智算科技有限公司"], ["请分析星河智算科技有限公司"]),
+    EvalCase("AI提示词动词前缀剥离2", "帮我审阅晨曦精密制造股份有限公司的采购合同条款。", ["晨曦精密制造股份有限公司"], ["帮我审阅晨曦精密制造股份有限公司"]),
+    EvalCase("AI提示词动词前缀剥离3", "请帮我核查蓝海生物医药有限公司是否存在关联方交易。", ["蓝海生物医药有限公司"], ["请帮我核查蓝海生物医药有限公司"]),
+    EvalCase("AI提示词多主体对比", "对比星河智算科技有限公司与极光数科有限公司的研发费用率。", ["星河智算科技有限公司", "极光数科有限公司"], ["对比星河智算科技有限公司"]),
+    EvalCase("格式化手机号-连字符", "紧急联系人林默，手机 138-1234-5678，请勿外传。", ["138-1234-5678", "林默"], []),
+    EvalCase("格式化手机号-空格分隔", "回访电话 139 8765 4321，联系人周启明。", ["139 8765 4321", "周启明"], []),
+    EvalCase("格式化银行卡-Luhn合法", f"收款账号：{_TEST_CARD_FMT}，开户名：沈清河。", [_TEST_CARD_FMT, "沈清河"], []),
+    EvalCase("连续银行卡-Luhn合法", f"对公结算卡号 {_TEST_CARD} 已完成核对。", [_TEST_CARD], []),
+    EvalCase("外企CoLtd与PteLtd后缀", "Licensed to Nova Semiconductor Co., Ltd. and Apex Holdings Pte. Ltd. under MSA.", ["Nova Semiconductor Co., Ltd.", "Apex Holdings Pte. Ltd."], []),
+    EvalCase("德企GmbH与英企PLC", "Joint venture with Meridian BioPharma GmbH and Crestline Energy PLC.", ["Meridian BioPharma GmbH", "Crestline Energy PLC"], []),
+    EvalCase("证券与资产评估机构", "本次发行由华泰联合证券股份有限公司保荐，坤元资产评估有限公司评估。", ["华泰联合证券股份有限公司", "坤元资产评估有限公司"], []),
+    EvalCase("双引号与书名号别名定义", "成都锦程新材料有限公司（统称“锦程新材”）2025年产能扩张，锦程新材已投产。", ["成都锦程新材料有限公司", "锦程新材"], []),
+    EvalCase("详细门牌室号地址", "注册地址：中国（上海）自由贸易试验区世纪大道1090号523室。", ["世纪大道1090号523室"], []),
+    EvalCase("深圳园区街道地址", "研发总部位于深圳市南山区高新南一道88号创智大厦12层。", ["深圳市南山区高新南一道88号创智大厦12层"], []),
+    EvalCase("财务总监与董秘角色人名", "公司董事长陆景行、财务总监苏婉清及董事会秘书顾承泽出席会议。", ["陆景行", "苏婉清", "顾承泽"], []),
+    EvalCase("签字会计师与合伙人", "本报告由项目合伙人许知微、签字会计师谢明哲审核签发。", ["许知微", "谢明哲"], []),
+    EvalCase("多邮箱与内网IP", "请抄送 audit@xinghe-tech.cn 与 legal@chenxi-mfg.com，服务器 192.168.10.88。", ["audit@xinghe-tech.cn", "legal@chenxi-mfg.com", "192.168.10.88"], []),
+    EvalCase("GitHub与Slack令牌泄露", "配置误提交 ghp_1234567890abcdefghij1234567890 与 xoxb-123456789012-abcdefghij。", ["ghp_1234567890abcdefghij1234567890", "xoxb-123456789012-abcdefghij"], []),
+    EvalCase("负样本：非法Luhn格式化卡号", f"测试编号 {_BAD_CARD_FMT} 不是合法银行卡号。", [], [_BAD_CARD_FMT]),
+    EvalCase("负样本：监管与交易所简称", "按照上交所、深交所、北交所与全国中小企业股份转让系统规则披露。", [], ["上海证券交易所", "深圳证券交易所", "北京证券交易所", "全国中小企业股份转让系统"]),
+    EvalCase("负样本：会计准则与法规条文", "依据企业会计准则第14号收入及第21号租赁进行追溯调整。", [], ["企业会计准则", "第14号", "第21号"]),
+    EvalCase("负样本：英文财务术语", "Due Diligence, Non Disclosure, Internal Control, Risk Assessment, Supply Chain.", [], ["Due Diligence", "Non Disclosure", "Internal Control", "Risk Assessment", "Supply Chain"]),
+    EvalCase("负样本：通用职位称谓", "法定代表人、董事长、总经理、财务总监均应签署书面确认意见。", [], ["法定代表人", "董事长", "总经理", "财务总监"]),
+    EvalCase("负样本：普通日期与区间", "报告期为2023年1月1日至2025年12月31日，资产负债率42.8%。", [], ["2023年1月1日", "2025年12月31日", "42.8%"]),
+    EvalCase("负样本：泛指业务角色", "发行人、标的公司、交易对手方及关联公司均已纳入核查范围。", [], ["标的公司", "关联公司"]),
 ]
 
 
